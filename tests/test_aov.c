@@ -35,7 +35,7 @@ static void test_codes(void)
 {
     const float k = aom_k_dac_nominal();
     NEAR(k * 1e6, 180.8, 0.1);
-    NEAR(aom_k_adc_nominal() * 1e3, 19.68, 0.01);
+    NEAR(aom_k_adc_nominal() * 1e3, 19.92, 0.01);
     bool cl;
     const uint16_t c10 = aom_code(10.0f, k, 0.0f, &cl);
     CHECK(!cl);
@@ -46,7 +46,7 @@ static void test_codes(void)
     CHECK(aom_code(1.0f, 0.0f, 0.0f, &cl) == 0u);          /* k = 0 guarded                  */
     /* Full over-range setpoint stays inside the code range with nominal k. */
     CHECK(aom_code(aom_s7_to_v(AOM_S7_MAX), k, 0.0f, &cl) < 65535u && !cl);
-    NEAR(aom_rb_volts(508.0f, aom_k_adc_nominal(), 0.0f), 508 * 0.019677, 0.01);
+    NEAR(aom_rb_volts(508.0f, aom_k_adc_nominal(), 0.0f), 508 * 0.019913, 0.01);
 }
 
 static void test_cal(void)
@@ -84,7 +84,7 @@ static bool run(aom_diag_t* d, const aom_diag_cfg_t* c, uint32_t* t, uint32_t ms
     const uint32_t end = *t + ms;
     for (; (int32_t)(end - *t) > 0; *t += 5u) {
         const bool was = apply;
-        apply = aom_diag_step(d, c, true, *t, u_set, u_rb, 0.3f);
+        apply = aom_diag_step(d, c, true, *t, u_set, u_rb, 0.3f, true);
         if (apply != was) { aom_diag_blank(d, *t, c->blank_ms); }
     }
     return apply;
@@ -137,7 +137,15 @@ static void test_diag(void)
 
     /* Inactive resets everything. */
     run(&d, &CFG, &t, 200, 5.0f, 0.1f);
-    CHECK(aom_diag_step(&d, &CFG, false, t, 5.0f, 0.1f, 0.3f) && !d.ovl && d.state == AOM_ST_NORMAL);
+    CHECK(aom_diag_step(&d, &CFG, false, t, 5.0f, 0.1f, 0.3f, true) && !d.ovl && d.state == AOM_ST_NORMAL);
+
+    /* A due probe waits while another channel is probing (TZ 6.3). */
+    aom_diag_reset(&d, t);
+    run(&d, &CFG, &t, 200, 5.0f, 0.1f);                     /* tripped */
+    CHECK(d.state == AOM_ST_TRIPPED);
+    t += 6000u;                                             /* probe overdue */
+    CHECK(!aom_diag_step(&d, &CFG, true, t, 5.0f, 0.0f, 0.3f, false) && d.state == AOM_ST_TRIPPED);
+    CHECK(aom_diag_step(&d, &CFG, true, t, 5.0f, 0.0f, 0.3f, true) && d.state == AOM_ST_PROBE);
 
     /* No flicker on noise around the threshold shorter than the debounce. */
     aom_diag_reset(&d, t);

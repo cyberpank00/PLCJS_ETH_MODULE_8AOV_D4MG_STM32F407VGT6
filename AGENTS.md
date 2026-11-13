@@ -57,9 +57,13 @@ The TZ section 12 acceptance on a board is the real verification.
   resets (8AOC switched it off — not here).
 - **The AOV task is the only code touching SPI** (TZ 3). Modbus calls only store
   values and wake the task (`AOV_TASK_FLAG_WAKE`).
-- **No PG_ANA** on this board (confirmed): analog power is judged from the
-  devices (`classify_dac_down`). If a PG_ANA pin is ever added, wire it in
-  `aov_module.c` there.
+- **No PG_ANA** (TZ rev. 2): analog power = DEVICE_ID answers (20 ms poll,
+  2 bad -> ANA_POWER_FAIL; 100 ms poll while down, 2 good -> re-init). DAC
+  silent > 1 s -> DC/DC restart (`start_restart`), >= 5 s apart, counted in
+  IR347; DAC_FAIL after 3. Overload probes of different channels never
+  overlap (`may_probe`).
+- `aov_early_pins()` (main.c, USER CODE 0/1) drives DAC_CS/MCP_CS high and
+  PVD_CTRL on before HAL_Init (TZ rev. 2 section 3).
 - **Flash:** only through `nvstore_flash` (sectors 10/11). Records are appended
   to both sectors; a sector is erased only when full, and the other sector
   holds a complete copy meanwhile. Changing `settings_t` or `calib_rec_t` needs a

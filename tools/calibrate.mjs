@@ -24,7 +24,7 @@ const IP = opt('ip', '192.168.1.10');
 const PORT = Number(opt('port', '502'));
 const UNIT = Number(opt('unit', '1'));
 
-const HR = { KEY: 200, CH: 201, CODE: 202, SUM64: 203, UV: 204, CMD: 206, RESULT: 207, SERIAL: 208, DATE: 210 };
+const HR = { KEY: 200, CH: 201, CODE: 202, SUM64: 203, UV: 205, CMD: 207, RESULT: 208, SERIAL: 209, DATE: 211 };
 const KEY = 0xCA1B;
 const RESULT_TEXT = ['OK', 'state', 'points missing', 'k_dac out of ±2 %', '|b_dac| > 50 mV',
   'k_adc out of ±5 %', '|b_adc| > 200 mV', 'Flash write failed', 'bad argument'];
@@ -96,7 +96,8 @@ async function status(mb) {
   const act = (await mb.ir(308, 8)).map(s16);
   const st = await mb.ir(316, 8);
   const [dh, dl] = await mb.ir(327, 2);
-  console.log(`module status 0x${mod.toString(16).padStart(4, '0')}, calibration date ${new Date(((dh << 16) | dl) * 1000).toISOString()}`);
+  const [restarts] = await mb.ir(347);
+  console.log(`module status 0x${mod.toString(16).padStart(4, '0')}, calibration date ${new Date(((dh << 16) | dl) * 1000).toISOString()}, DC/DC restarts ${restarts}`);
   for (let ch = 0; ch < 8; ch++) {
     console.log(`AO${ch}: set ${(act[ch] * 10 / 27648).toFixed(3)} V  readback ${(rb[ch] / 1000).toFixed(3)} V  status 0x${st[ch].toString(16)}`);
   }

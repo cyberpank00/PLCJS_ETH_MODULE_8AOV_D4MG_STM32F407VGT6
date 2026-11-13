@@ -29,14 +29,14 @@
   *  ---- Holding — service / calibration (TZ 9.4) ------------------------------
   *      200 key: 0xCA1B enters service mode (read back 0xCA1B), anything else
   *          leaves it; auto-exit after 10 min without service access
-  *      201 channel 0..7       202 raw DAC code of that channel (service only)
-  *      203 raw ADC sum of 64 samples (RO; = average × 64)
-  *      204..205 measured terminal voltage, µV int32 (high word first)
-  *      206 command: 1 point 1, 2 point 2, 3 compute channel, 4 save to Flash,
-  *          5 discard unsaved
-  *      207 result (RO): 0 OK, 1 state, 2 points, 3 k_dac, 4 b_dac, 5 k_adc,
+  *      201 channel 0..7 (terminals)  202 raw DAC code of that channel (service only)
+  *      203..204 raw ADC sum of 64 samples, u32 (RO)
+  *      205..206 measured terminal voltage, µV int32 (high word first)
+  *      207 command: 1 point 1, 2 point 2, 3 compute channel, 4 save to Flash,
+  *          5 discard unsaved, 6 DC/DC restart (500 ms off)
+  *      208 result (RO): 0 OK, 1 state, 2 points, 3 k_dac, 4 b_dac, 5 k_adc,
   *          6 b_adc, 7 Flash, 8 argument, 0xFFFF busy
-  *      208..209 serial number (u32)   210..211 calibration date, Unix time (u32)
+  *      209..210 serial number (u32)   211..212 calibration date, Unix time (u32)
   *    In service mode setpoints are not applied, diagnostics and the comms
   *    timeout are off.
   *
@@ -44,12 +44,13 @@
   *      300..307 readback, mV int16          308..315 applied value, S7
   *      316..323 channel status: bit0 OVERLOAD, 1 EXT_VOLTAGE, 2 SETPOINT_CLAMPED,
   *               3 SUBSTITUTE_ACTIVE, 4 DISABLED, 5 NOT_VALID, 6 DIAG_BLANKED
-  *      324 module status: bit0 ANA_POWER_FAIL, 1 DAC_COMM_FAIL, 2 DAC_FAIL,
+  *      324 module status: bit0 ANA_POWER_FAIL (DAC silent), 1 DAC_COMM_FAIL
+  *          (an init attempt failed), 2 DAC_FAIL (restarts did not help),
   *          3 DAC_REF_ALARM, 4 ADC_COMM_FAIL, 5 NOT_CALIBRATED, 6 CAL_CRC_ERROR,
   *          7 COMM_TIMEOUT, 8 PARAM_CRC_ERROR, 9 service mode, 15 any error
   *      325 DAC SPI error counter        326 ADC error counter (saturating)
   *      327..328 calibration date (u32)  329..336 DAC code ×8  337..344 raw ADC ×8
-  *      345..346 serial number (u32)
+  *      345..346 serial number (u32)   347 DC/DC restarts (saturating)
   *    Global: 120 fw major, 121 fw minor, 122/123 uptime s (lo/hi),
   *      125 module id (0x08A8), 126 on-chip temperature (signed 0.1 °C),
   *      129 settings saves since boot, 130 last save result (0 none, 1 ok, 2 failed)
@@ -133,7 +134,8 @@ extern "C" {
 #define MB_IR_ADC_RAW               337u
 #define MB_IR_SERIAL_HI             345u
 #define MB_IR_SERIAL_LO             346u
-#define MB_IR_AO_END                347u
+#define MB_IR_RESTARTS              347u
+#define MB_IR_AO_END                348u
 
 /* Module ID (input register 125). */
 #define MODULE_ID_08AOV             0x08A8u

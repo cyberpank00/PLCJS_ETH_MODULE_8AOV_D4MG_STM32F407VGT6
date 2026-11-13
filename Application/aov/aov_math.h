@@ -44,7 +44,7 @@ typedef struct {
 } aom_cal_t;
 
 float aom_k_dac_nominal(void);   /* 2.5 · 4.74 / 65536 ≈ 180.8 µV/LSB   */
-float aom_k_adc_nominal(void);   /* 5.0 · 133/33 / 1024 ≈ 19.68 mV/LSB  */
+float aom_k_adc_nominal(void);   /* 5.06 · 133/33 / 1024 ≈ 19.92 mV/LSB */
 void  aom_cal_defaults(aom_cal_t* c);
 
 /* ---- setpoint formats ---------------------------------------------------- */
@@ -112,11 +112,14 @@ float aom_diag_threshold_v(uint16_t thr_mv, bool calibrated);
  *                  not in service mode. Inactive resets the state and flags.
  *  @param u_target voltage the channel should output (setpoint/substitute).
  *  @param u_rb     measured terminal voltage.
+ *  @param may_probe false while another channel is probing: overload retries
+ *                  of different channels must not overlap (TZ 6.3); a due
+ *                  probe then waits.
  *  @return true = output u_target, false = hold the channel at 0 V
  *          (overload action 1, tripped). The caller blanks on every change of
  *          the applied code, including the ones this function causes. */
 bool aom_diag_step(aom_diag_t* d, const aom_diag_cfg_t* c, bool active, uint32_t now,
-                   float u_target, float u_rb, float thr_v);
+                   float u_target, float u_rb, float thr_v, bool may_probe);
 
 /* ---- module-level rules (TZ 9.3, 7.3) -------------------------------------- */
 /** True if every raw code is at a rail (0 or 1023). */

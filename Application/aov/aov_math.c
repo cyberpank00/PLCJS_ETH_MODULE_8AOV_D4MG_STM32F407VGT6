@@ -142,7 +142,7 @@ static void debounce(bool cond, bool* flag, bool* run, uint32_t* t, uint32_t now
 }
 
 bool aom_diag_step(aom_diag_t* d, const aom_diag_cfg_t* c, bool active, uint32_t now,
-                   float u_target, float u_rb, float thr_v)
+                   float u_target, float u_rb, float thr_v, bool may_probe)
 {
     if (!active) {
         aom_diag_reset(d, now);
@@ -153,7 +153,7 @@ bool aom_diag_step(aom_diag_t* d, const aom_diag_cfg_t* c, bool active, uint32_t
     if (d->state == AOM_ST_TRIPPED) {
         if (c->action == 0u) {
             d->state = AOM_ST_NORMAL;
-        } else if (reached(now, d->next_probe)) {
+        } else if (may_probe && reached(now, d->next_probe)) {
             d->state = AOM_ST_PROBE;
             d->ovl_run = false;
             d->ovl_t = now;

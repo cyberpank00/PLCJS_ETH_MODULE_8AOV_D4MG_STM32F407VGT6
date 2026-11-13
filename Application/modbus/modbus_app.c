@@ -63,6 +63,7 @@ static uint16_t read_input(uint16_t a)
     case MB_IR_CAL_DATE_LO:  return (uint16_t)(aov_cal_date() & 0xFFFFu);
     case MB_IR_SERIAL_HI:    return (uint16_t)(aov_cal_serial() >> 16);
     case MB_IR_SERIAL_LO:    return (uint16_t)(aov_cal_serial() & 0xFFFFu);
+    case MB_IR_RESTARTS:     return aov_restarts();
     case MB_IR_FW_VER_MAJOR: return FW_VER_MAJOR;
     case MB_IR_FW_VER_MINOR: return FW_VER_MINOR;
     case MB_IR_UPTIME_LO:    return (uint16_t)((HAL_GetTick() / 1000u) & 0xFFFFu);

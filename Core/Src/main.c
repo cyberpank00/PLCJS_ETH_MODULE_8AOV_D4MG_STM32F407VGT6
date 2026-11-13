@@ -59,7 +59,26 @@ void MX_FREERTOS_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-
+/* 8AOV (TZ rev. 2, section 3): DAC_CS / MCP_CS high and PVD_CTRL at its ON
+ * level before anything else — while the MCU pins float the isolators could
+ * pass an active (low) chip-select to the isolated side. Level first (BSRR),
+ * then the pin becomes an output, so no glitch. Register level: runs before
+ * HAL_Init and the clock set-up. */
+static void aov_early_pins(void)
+{
+  RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN | RCC_AHB1ENR_GPIOBEN | RCC_AHB1ENR_GPIODEN;
+  (void)RCC->AHB1ENR;
+  DAC_CS_GPIO_Port->BSRR = DAC_CS_Pin;
+  MCP_CS_GPIO_Port->BSRR = MCP_CS_Pin;
+  PVD_CTRL_GPIO_Port->BSRR = (PVD_CTRL_ON_LEVEL == GPIO_PIN_SET) ? PVD_CTRL_Pin
+                                                                 : ((uint32_t)PVD_CTRL_Pin << 16);
+  const uint16_t pins[3] = { DAC_CS_Pin, MCP_CS_Pin, PVD_CTRL_Pin };
+  GPIO_TypeDef* const ports[3] = { DAC_CS_GPIO_Port, MCP_CS_GPIO_Port, PVD_CTRL_GPIO_Port };
+  for (int i = 0; i < 3; i++) {
+    const uint32_t n = (uint32_t)__builtin_ctz(pins[i]);
+    ports[i]->MODER = (ports[i]->MODER & ~(3u << (2u * n))) | (1u << (2u * n));
+  }
+}
 /* USER CODE END 0 */
 
 /**
@@ -70,7 +89,7 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-
+  aov_early_pins();
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/

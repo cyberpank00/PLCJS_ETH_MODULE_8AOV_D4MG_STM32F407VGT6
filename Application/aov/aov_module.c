@@ -1,7 +1,7 @@
 /**
   ******************************************************************************
   * @file    aov_module.c
-  * @brief   8AOV output logic (see aov_module.h).
+  * @brief   8AOV output logic (see aov_module.h), TZ revision 2.
   ******************************************************************************
   */
 #include "aov_module.h"
@@ -19,18 +19,24 @@
 
 uint32_t modbus_app_last_request_tick(void);
 
-#define CHECK_PERIOD_MS     100u    /* DAC supervision / re-init attempts (TZ 4.2) */
-#define REINIT_TRIES        3u
-#define RAIL_OFF_MS         500u    /* one-shot DC/DC restart (TZ 7.3)            */
-#define RAIL_SETTLE_MS      10u
+#define ID_PERIOD_MS        20u     /* DEVICE_ID poll while up (TZ 4.2)            */
+#define ID_BAD_LIMIT        2u      /* 2 bad reads in a row -> ANA_POWER_FAIL       */
+#define CHECK_PERIOD_MS     100u    /* register check / ID poll while down          */
+#define ID_GOOD_LIMIT       2u      /* 2 good reads in a row -> re-initialise       */
+#define MISMATCH_LIMIT      3u
+#define DOWN_RESTART_MS     1000u   /* DAC silent this long -> restart the DC/DC     */
+#define RESTART_SPACING_MS  5000u   /* at most one restart per 5 s                  */
+#define RESTART_FAIL_LIMIT  3u      /* restarts without an answer -> DAC_FAIL       */
+#define RAIL_OFF_MS         500u
+#define RAIL_SETTLE_MS      50u     /* DC/DC + LDO start-up (TZ 4.1 step 1)         */
 #define ADC_DEAD_MS         1000u
 #define ADC_SAMPLES         4u
 
 /* ---- state shared with the Modbus task ------------------------------------ */
-static volatile int16_t  s_setpoint[AOV_CHANNELS];     /* master S7 value        */
+static volatile int16_t  s_setpoint[AOV_CHANNELS];     /* master S7 value          */
 static volatile uint8_t  s_sp_clamped;                 /* bit = last write clamped */
 static volatile uint8_t  s_subst;                      /* bit = substitute active  */
-static volatile bool     s_params_dirty;
+static volatile bool     s_restart_req;                /* service command 6        */
 static osThreadId_t      s_task;
 
 /* ---- AO task state ---------------------------------------------------------- */
@@ -41,23 +47,21 @@ static uint16_t   s_raw[AOV_CHANNELS];        /* averaged ADC code (rounded)    
 static float      s_raw_f[AOV_CHANNELS];
 static aom_diag_t s_diag[AOV_CHANNELS];
 
-static bool       s_dac_ok;
-static bool       s_dac_fail;
-static bool       s_ana_fail;
-static bool       s_dac_comm_fail;
+static bool       s_dac_ok;           /* DAC answers and is configured             */
+static bool       s_ana_fail;         /* DAC silent: no analog power (TZ 7.3)      */
+static bool       s_dac_comm_fail;    /* an initialisation attempt failed          */
+static bool       s_dac_fail;         /* re-init / DC/DC restarts did not help     */
 static bool       s_ref_alarm;
 static bool       s_adc_fail;
 static bool       s_comm_timeout;
-static uint8_t    s_reinit_fails;
-static uint8_t    s_mismatch;
-static bool       s_rail_cycled;
-static uint32_t   s_rail_off_at;
-static uint8_t    s_rail_phase;       /* 0 none, 1 off, 2 settling */
-static uint32_t   s_last_check;
+static uint8_t    s_id_bad, s_id_good, s_mismatch, s_restart_fails;
+static uint32_t   s_last_id, s_last_check, s_down_since, s_last_restart;
+static bool       s_restarted_once;
+static uint8_t    s_rail_phase;       /* 0 none, 1 off, 2 settling                 */
+static uint32_t   s_rail_t;
 static uint32_t   s_adc_suspect_since;
 static bool       s_adc_suspect;
-static uint16_t   s_dac_err;
-static uint16_t   s_adc_err;
+static uint16_t   s_dac_err, s_adc_err, s_restarts;
 
 /* ---- calibration / service ----------------------------------------------------- */
 static calib_rec_t s_work;            /* coefficients in use (stored or edited) */
@@ -65,7 +69,7 @@ static volatile bool     s_svc;
 static volatile uint32_t s_svc_touch;
 static volatile uint8_t  s_svc_ch;
 static volatile uint16_t s_svc_code;
-static volatile uint16_t s_svc_sum64;
+static volatile uint32_t s_svc_sum64;
 static volatile uint32_t s_svc_uv;
 static volatile uint16_t s_svc_cmd;           /* pending command, 0 = none        */
 static volatile uint16_t s_svc_result;
@@ -113,21 +117,26 @@ static float rb_volts(uint8_t ch)
 }
 
 /* Target S7 value of a channel and whether it is a substitute. */
-static int16_t target_s7(uint8_t ch, bool* subst)
+static int16_t target_s7(uint8_t ch)
 {
     const aov_params_t* p = &settings_get()->par;
-    *subst = false;
     if ((p->ch_mask & (1u << ch)) == 0u) { return 0; }
-    if ((s_subst & (1u << ch)) != 0u)    { *subst = true; return p->subst[ch]; }
+    if ((s_subst & (1u << ch)) != 0u)    { return p->subst[ch]; }
     return s_setpoint[ch];
 }
 
-/* Full DAC bring-up; on success every channel gets its current target. */
+/* Full DAC initialisation (TZ 4.1); on success every channel starts from
+ * zero code and the next tick writes the current targets with blanking. */
 static bool dac_bringup(uint32_t now)
 {
-    if (!dac80508_init()) { return false; }
+    if (!dac80508_init()) {
+        s_dac_comm_fail = true;
+        return false;
+    }
     s_dac_ok = true;
-    s_mismatch = 0u;
+    s_ana_fail = s_dac_comm_fail = s_dac_fail = false;
+    s_id_bad = s_id_good = s_mismatch = s_restart_fails = 0u;
+    s_last_id = s_last_check = now;
     for (uint8_t ch = 0u; ch < AOV_CHANNELS; ch++) {
         s_code[ch] = 0u;                              /* soft reset -> zero code */
         aom_diag_reset(&s_diag[ch], now);
@@ -136,12 +145,24 @@ static bool dac_bringup(uint32_t now)
     return true;
 }
 
-/* Classify a DAC that does not answer (TZ 7.3 without PG_ANA). */
-static void classify_dac_down(void)
+static void go_down(uint32_t now)
 {
-    sample_adc();
-    s_ana_fail = aom_adc_all_rail(s_raw);
-    s_dac_comm_fail = !s_ana_fail;
+    s_dac_ok = false;
+    s_ana_fail = true;
+    s_down_since = now;
+    s_id_good = 0u;
+    s_last_check = now;
+}
+
+static void start_restart(uint32_t now)
+{
+    rail_set(false);
+    s_rail_phase = 1u;
+    s_rail_t = now;
+    s_last_restart = now;
+    s_restarted_once = true;
+    s_restarts = aom_sat_inc(s_restarts);
+    if (s_dac_ok) { go_down(now); }
 }
 
 /* ---- start-up ------------------------------------------------------------------------ */
@@ -157,22 +178,37 @@ void aov_early_init(void)
 
     rail_set(true);
     dac80508_bus_init();
-    HAL_Delay(RAIL_SETTLE_MS);          /* POR margin of a freshly powered DAC */
+    /* >= 50 ms after the DC/DC came up (TZ 4.1): it starts with the board on a
+     * cold boot and stays on across an MCU reset, so wait until 50 ms after
+     * reset — still well inside the 200 ms start-up budget (TZ 7.1). */
+    while (now_ms() < RAIL_SETTLE_MS) { }
     const uint32_t now = now_ms();
-    if (!dac_bringup(now)) {
-        classify_dac_down();
-        s_dac_ok = false;
-    } else {
+    if (dac_bringup(now)) {
         aov_tick();                     /* write the start values right away */
+    } else {
+        go_down(now);
     }
-    s_last_check = now;
 }
 
 void aov_set_task(osThreadId_t task) { s_task = task; }
 
-/* ---- DAC supervision (TZ 4.2) -------------------------------------------------------- */
-static void dac_check(uint32_t now)
+/* ---- DAC supervision while up (TZ 4.2, 7.3) ------------------------------------------ */
+static void dac_supervise(uint32_t now)
 {
+    /* DEVICE_ID every 20 ms: the analog-power indicator. */
+    if ((now - s_last_id) >= ID_PERIOD_MS) {
+        s_last_id = now;
+        if (dac80508_id_ok()) {
+            s_id_bad = 0u;
+        } else if (++s_id_bad >= ID_BAD_LIMIT) {
+            s_dac_err = aom_sat_inc(s_dac_err);
+            go_down(now);
+            return;
+        }
+    }
+    if ((now - s_last_check) < CHECK_PERIOD_MS) { return; }
+    s_last_check = now;
+
     bool bad = dac80508_read_reg(DAC80508_REG_GAIN) != DAC80508_GAIN_VALUE ||
                dac80508_read_reg(DAC80508_REG_CONFIG) != DAC80508_CONFIG_VALUE ||
                dac80508_read_reg(DAC80508_REG_SYNC) != DAC80508_SYNC_VALUE;
@@ -183,47 +219,50 @@ static void dac_check(uint32_t now)
 
     if (!bad) { s_mismatch = 0u; return; }
     s_dac_err = aom_sat_inc(s_dac_err);
-    if (++s_mismatch >= REINIT_TRIES) {
-        s_dac_ok = false;                 /* full re-initialisation below */
-        s_reinit_fails = 0u;
+    if (++s_mismatch >= MISMATCH_LIMIT) {
+        if (!dac_bringup(now)) {          /* re-initialisation failed */
+            s_dac_fail = true;
+            go_down(now);
+        }
         return;
     }
-    /* Rewrite the configuration and every channel. */
     dac80508_write_reg(DAC80508_REG_CONFIG, DAC80508_CONFIG_VALUE);
     dac80508_write_reg(DAC80508_REG_GAIN,   DAC80508_GAIN_VALUE);
     dac80508_write_reg(DAC80508_REG_SYNC,   DAC80508_SYNC_VALUE);
     for (uint8_t ch = 0u; ch < AOV_CHANNELS; ch++) { write_code(ch, s_code[ch]); }
-    (void)now;
 }
 
+/* ---- recovery while the DAC is silent (TZ 7.3) --------------------------------------- */
 static void dac_recover(uint32_t now)
 {
     if (s_rail_phase == 1u) {                         /* DC/DC held off */
-        if ((now - s_rail_off_at) < RAIL_OFF_MS) { return; }
+        if ((now - s_rail_t) < RAIL_OFF_MS) { return; }
         rail_set(true);
         s_rail_phase = 2u;
-        s_rail_off_at = now;
+        s_rail_t = now;
         return;
     }
-    if (s_rail_phase == 2u) {
-        if ((now - s_rail_off_at) < RAIL_SETTLE_MS) { return; }
+    if (s_rail_phase == 2u) {                         /* DC/DC + LDO start-up */
+        if ((now - s_rail_t) < RAIL_SETTLE_MS) { return; }
         s_rail_phase = 0u;
+        s_down_since = now;                           /* restart the 1 s window */
+        s_last_check = now - CHECK_PERIOD_MS;         /* poll at once */
     }
-    if (dac_bringup(now)) {
-        s_dac_fail = s_ana_fail = s_dac_comm_fail = false;
-        s_reinit_fails = 0u;
-        return;
+    if ((now - s_last_check) < CHECK_PERIOD_MS) { return; }
+    s_last_check = now;
+
+    if (dac80508_id_ok()) {
+        if (++s_id_good >= ID_GOOD_LIMIT && dac_bringup(now)) { return; }
+    } else {
+        s_id_good = 0u;
     }
-    classify_dac_down();
-    if (s_reinit_fails < 0xFFu) { s_reinit_fails++; }
-    if (s_reinit_fails >= REINIT_TRIES) {
-        s_dac_fail = true;
-        if (!s_rail_cycled) {                         /* once per boot */
-            s_rail_cycled = true;
-            rail_set(false);
-            s_rail_phase = 1u;
-            s_rail_off_at = now;
-        }
+
+    /* Silent for > 1 s: restart the DC/DC, at most once per 5 s. */
+    if ((now - s_down_since) > DOWN_RESTART_MS &&
+        (!s_restarted_once || (now - s_last_restart) >= RESTART_SPACING_MS)) {
+        if (s_restart_fails < 0xFFu) { s_restart_fails++; }
+        if (s_restart_fails > RESTART_FAIL_LIMIT) { s_dac_fail = true; }
+        start_restart(now);
     }
 }
 
@@ -235,6 +274,7 @@ static void service_command(uint16_t cmd)
     switch (cmd) {
     case 1u:
     case 2u: {
+        if (!s_dac_ok) { s_svc_result = AOM_CAL_ERR_STATE; break; }
         aom_point_t* p = &s_pt[ch][cmd - 1u];
         p->code = s_svc_code;
         p->u    = (float)(int32_t)s_svc_uv / 1.0e6f;
@@ -277,19 +317,18 @@ void aov_tick(void)
     const aov_params_t* p = &settings_get()->par;
 
     if (s_svc && (now - s_svc_touch) > AOV_SVC_TIMEOUT_MS) { s_svc = false; }
-    const uint16_t cmd = s_svc_cmd;
+    uint16_t cmd = s_svc_cmd;
     if (cmd != 0u) { s_svc_cmd = 0u; }
 
-    /* DAC down: retry every 100 ms (TZ 4.2 / 7.3). */
-    if (!s_dac_ok) {
-        if ((now - s_last_check) >= CHECK_PERIOD_MS || s_rail_phase != 0u) {
-            s_last_check = now;
-            dac_recover(now);
-        }
-        if (!s_dac_ok) {
-            if (cmd != 0u) { s_svc_result = AOM_CAL_ERR_STATE; }
-            return;
-        }
+    /* Service command 6: DC/DC restart (also how TZ 12 #10 simulates a loss). */
+    if (cmd == 6u) {
+        cmd = 0u;
+        if (s_rail_phase == 0u) { start_restart(now); }
+        s_svc_result = AOM_CAL_OK;
+    }
+    if (s_restart_req) {
+        s_restart_req = false;
+        if (s_rail_phase == 0u) { start_restart(now); }
     }
 
     /* Comms loss (TZ 7.2): any request restarts the timer. */
@@ -301,11 +340,25 @@ void aov_tick(void)
         s_comm_timeout = false;
     }
 
-    /* Setpoints -> codes, with diagnostics deciding overload trips. */
+    /* DAC silent: no ADC polling, no diagnostics, only the recovery path. */
+    if (!s_dac_ok) {
+        dac_recover(now);
+        if (!s_dac_ok) {
+            if (cmd != 0u) { s_svc_result = AOM_CAL_ERR_STATE; }
+            return;
+        }
+    }
+
+    /* Setpoints -> codes, with diagnostics deciding overload trips. Only one
+     * channel may probe after an overload at a time (TZ 6.3). */
     const aom_diag_cfg_t dc = diag_cfg();
     const bool calibrated = (calib_state() == CALIB_OK);
     const float thr = aom_diag_threshold_v(p->thr_mv, calibrated);
-    const bool module_ok = s_dac_ok && !s_adc_fail;
+    const bool module_ok = !s_adc_fail;
+    bool probing = false;
+    for (uint8_t ch = 0u; ch < AOV_CHANNELS; ch++) {
+        if (s_diag[ch].state == AOM_ST_PROBE) { probing = true; }
+    }
     uint8_t clamped = 0u;
     for (uint8_t ch = 0u; ch < AOV_CHANNELS; ch++) {
         uint16_t code;
@@ -314,16 +367,17 @@ void aov_tick(void)
             s_actual[ch] = 0;
             aom_diag_reset(&s_diag[ch], now);
         } else {
-            bool subst;
-            const int16_t s7 = target_s7(ch, &subst);
+            const int16_t s7 = target_s7(ch);
             const float u = aom_s7_to_v(s7);
             bool cl;
             code = aom_code(u, s_work.cal.k_dac[ch], s_work.cal.b_dac[ch], &cl);
             if (cl) { clamped |= (uint8_t)(1u << ch); }
             const bool enabled = (p->ch_mask & (1u << ch)) != 0u;
             const bool active = enabled && (p->diag_mask & (1u << ch)) != 0u && module_ok;
-            if (!aom_diag_step(&s_diag[ch], &dc, active, now, u, rb_volts(ch), thr)) { code = 0u; }
-            s_actual[ch] = (code == 0u && s7 != 0) ? 0 : s7;
+            const uint8_t before = s_diag[ch].state;
+            if (!aom_diag_step(&s_diag[ch], &dc, active, now, u, rb_volts(ch), thr, !probing)) { code = 0u; }
+            if (before != AOM_ST_PROBE && s_diag[ch].state == AOM_ST_PROBE) { probing = true; }
+            s_actual[ch] = (code == 0u) ? 0 : s7;
         }
         if (code != s_code[ch]) {
             write_code(ch, code);
@@ -338,7 +392,7 @@ void aov_tick(void)
     if (cmd != 0u) { service_command(cmd); }
     if (s_svc) { s_svc_sum64 = mcp3008_read_sum(BOARD_ADC_MAP[s_svc_ch], 64u); }
 
-    /* Dead-ADC rule (TZ 9.3). */
+    /* Dead-ADC rule (TZ 9.3): the DAC answers, every ADC code sits at a rail. */
     float expected[AOV_CHANNELS];
     for (uint8_t ch = 0u; ch < AOV_CHANNELS; ch++) {
         const float u = (float)s_code[ch] * s_work.cal.k_dac[ch] + s_work.cal.b_dac[ch];
@@ -346,19 +400,14 @@ void aov_tick(void)
     }
     const bool suspect = aom_adc_suspect(s_raw, expected);
     if (suspect && !s_adc_suspect) { s_adc_suspect_since = now; }
+    if (suspect && (now - s_last_check) >= CHECK_PERIOD_MS) { s_adc_err = aom_sat_inc(s_adc_err); }
     s_adc_suspect = suspect;
     s_adc_fail = suspect && (now - s_adc_suspect_since) > ADC_DEAD_MS;
 
-    /* DAC supervision every 100 ms. */
-    if ((now - s_last_check) >= CHECK_PERIOD_MS) {
-        s_last_check = now;
-        if (suspect) { s_adc_err = aom_sat_inc(s_adc_err); }
-        dac_check(now);
-    }
-    if (s_params_dirty) { s_params_dirty = false; }
+    dac_supervise(now);
 }
 
-/* ---- LEDs --------------------------------------------------------------------------- */
+/* ---- LEDs (TZ 7.5) ------------------------------------------------------------------ */
 static GPIO_TypeDef* const kLedPort[AOV_CHANNELS] = {
     AO0_STAT_GPIO_Port, AO1_STAT_GPIO_Port, AO2_STAT_GPIO_Port, AO3_STAT_GPIO_Port,
     AO4_STAT_GPIO_Port, AO5_STAT_GPIO_Port, AO6_STAT_GPIO_Port, AO7_STAT_GPIO_Port,
@@ -371,15 +420,18 @@ static const uint16_t kLedPin[AOV_CHANNELS] = {
 void aov_led_tick(uint16_t period_ms)
 {
     static uint16_t t;
-    t = (uint16_t)((t + period_ms) % 1000u);
-    const bool slow = t < 500u, fast = (t % 250u) < 125u;
+    t = (uint16_t)((t + period_ms) % 2000u);
+    const bool blink2hz  = (t % 500u) < 250u;       /* fault, and power fail (all in phase) */
+    const bool blink05hz = t < 1000u;               /* substitute value / service           */
+    const bool power_bad = s_ana_fail || s_dac_fail;
     for (uint8_t ch = 0u; ch < AOV_CHANNELS; ch++) {
         const uint16_t st = aov_ch_status(ch);
         bool on;
-        if ((st & AOV_CH_DISABLED) != 0u)                                              { on = false; }
-        else if ((st & (AOV_CH_NOT_VALID | AOV_CH_OVERLOAD | AOV_CH_EXT_VOLTAGE)) != 0u) { on = fast; }
-        else if ((st & AOV_CH_SUBSTITUTE) != 0u || s_svc)                               { on = slow; }
-        else                                                                            { on = true; }
+        if (power_bad)                                                   { on = blink2hz; }
+        else if ((st & AOV_CH_DISABLED) != 0u)                           { on = false; }
+        else if ((st & (AOV_CH_OVERLOAD | AOV_CH_EXT_VOLTAGE)) != 0u)    { on = blink2hz; }
+        else if ((st & AOV_CH_SUBSTITUTE) != 0u || s_svc)                { on = blink05hz; }
+        else                                                             { on = true; }
         HAL_GPIO_WritePin(kLedPort[ch], kLedPin[ch], on ? GPIO_PIN_SET : GPIO_PIN_RESET);
     }
 }
@@ -399,8 +451,7 @@ void aov_set_setpoint_mv(uint8_t ch, int32_t mv)
 {
     if (ch >= AOV_CHANNELS) { return; }
     bool cl;
-    const int16_t s7 = aom_mv_to_s7(mv, &cl);
-    s_setpoint[ch] = s7;
+    s_setpoint[ch] = aom_mv_to_s7(mv, &cl);
     s_sp_clamped = cl ? (uint8_t)(s_sp_clamped | (1u << ch)) : (uint8_t)(s_sp_clamped & ~(1u << ch));
     s_subst &= (uint8_t)~(1u << ch);
     wake();
@@ -408,11 +459,7 @@ void aov_set_setpoint_mv(uint8_t ch, int32_t mv)
 
 int16_t aov_get_setpoint_s7(uint8_t ch) { return (ch < AOV_CHANNELS) ? s_setpoint[ch] : 0; }
 
-void aov_params_changed(void)
-{
-    s_params_dirty = true;
-    wake();
-}
+void aov_params_changed(void) { wake(); }
 
 int16_t aov_readback_mv(uint8_t ch)
 {
@@ -449,7 +496,7 @@ uint16_t aov_mod_status(void)
     if (s_dac_fail)      { st |= AOV_MOD_DAC_FAIL; }
     if (s_ref_alarm)     { st |= AOV_MOD_DAC_REF_ALARM; }
     if (s_adc_fail)      { st |= AOV_MOD_ADC_COMM_FAIL; }
-    if (calib_state() != CALIB_OK)       { st |= AOV_MOD_NOT_CALIBRATED; }
+    if (calib_state() != CALIB_OK)        { st |= AOV_MOD_NOT_CALIBRATED; }
     if (calib_state() == CALIB_CRC_ERROR) { st |= AOV_MOD_CAL_CRC_ERROR; }
     if (s_comm_timeout)  { st |= AOV_MOD_COMM_TIMEOUT; }
     if (settings_param_error()) { st |= AOV_MOD_PARAM_CRC_ERROR; }
@@ -465,6 +512,7 @@ uint16_t aov_mod_status(void)
 
 uint16_t aov_dac_errors(void) { return s_dac_err; }
 uint16_t aov_adc_errors(void) { return s_adc_err; }
+uint16_t aov_restarts(void)   { return s_restarts; }
 uint16_t aov_dac_code(uint8_t ch) { return (ch < AOV_CHANNELS) ? s_code[ch] : 0u; }
 uint16_t aov_adc_raw(uint8_t ch) { return (ch < AOV_CHANNELS) ? s_raw[ch] : 0u; }
 uint32_t aov_cal_date(void) { return calib_stored()->date; }
@@ -475,19 +523,20 @@ uint16_t aov_service_read(uint16_t addr)
 {
     s_svc_touch = now_ms();
     switch (addr) {
-    case AOV_SVC_KEY:       return s_svc ? AOV_SVC_KEY_MAGIC : 0u;
-    case AOV_SVC_CHANNEL:   return s_svc_ch;
-    case AOV_SVC_DAC_CODE:  return s_svc_code;
-    case AOV_SVC_ADC_SUM64: return s_svc_sum64;
-    case AOV_SVC_U_UV_HI:   return (uint16_t)(s_svc_uv >> 16);
-    case AOV_SVC_U_UV_LO:   return (uint16_t)(s_svc_uv & 0xFFFFu);
-    case AOV_SVC_COMMAND:   return 0u;
-    case AOV_SVC_RESULT:    return s_svc_result;
-    case AOV_SVC_SERIAL_HI: return (uint16_t)(s_work.serial >> 16);
-    case AOV_SVC_SERIAL_LO: return (uint16_t)(s_work.serial & 0xFFFFu);
-    case AOV_SVC_DATE_HI:   return (uint16_t)(s_work.date >> 16);
-    case AOV_SVC_DATE_LO:   return (uint16_t)(s_work.date & 0xFFFFu);
-    default:                return 0u;
+    case AOV_SVC_KEY:        return s_svc ? AOV_SVC_KEY_MAGIC : 0u;
+    case AOV_SVC_CHANNEL:    return s_svc_ch;
+    case AOV_SVC_DAC_CODE:   return s_svc_code;
+    case AOV_SVC_ADC_SUM_HI: return (uint16_t)(s_svc_sum64 >> 16);
+    case AOV_SVC_ADC_SUM_LO: return (uint16_t)(s_svc_sum64 & 0xFFFFu);
+    case AOV_SVC_U_UV_HI:    return (uint16_t)(s_svc_uv >> 16);
+    case AOV_SVC_U_UV_LO:    return (uint16_t)(s_svc_uv & 0xFFFFu);
+    case AOV_SVC_COMMAND:    return 0u;
+    case AOV_SVC_RESULT:     return s_svc_result;
+    case AOV_SVC_SERIAL_HI:  return (uint16_t)(s_work.serial >> 16);
+    case AOV_SVC_SERIAL_LO:  return (uint16_t)(s_work.serial & 0xFFFFu);
+    case AOV_SVC_DATE_HI:    return (uint16_t)(s_work.date >> 16);
+    case AOV_SVC_DATE_LO:    return (uint16_t)(s_work.date & 0xFFFFu);
+    default:                 return 0u;
     }
 }
 
@@ -515,7 +564,7 @@ bool aov_service_write(uint16_t addr, uint16_t v)
     case AOV_SVC_U_UV_HI: s_svc_uv = (s_svc_uv & 0x0000FFFFu) | ((uint32_t)v << 16); break;
     case AOV_SVC_U_UV_LO: s_svc_uv = (s_svc_uv & 0xFFFF0000u) | v; break;
     case AOV_SVC_COMMAND:
-        if (v < 1u || v > 5u) { return false; }
+        if (v < 1u || v > 6u) { return false; }
         if (s_cal_save_pending) { s_svc_result = AOM_CAL_BUSY; return true; }
         s_svc_result = AOM_CAL_BUSY;
         s_svc_cmd = v;
@@ -525,7 +574,7 @@ bool aov_service_write(uint16_t addr, uint16_t v)
     case AOV_SVC_DATE_HI:   if (!s_svc) { return false; } s_work.date = (s_work.date & 0xFFFFu) | ((uint32_t)v << 16); break;
     case AOV_SVC_DATE_LO:   if (!s_svc) { return false; } s_work.date = (s_work.date & 0xFFFF0000u) | v; break;
     default:
-        return false;   /* 203, 207: read-only */
+        return false;   /* ADC sum, result: read-only */
     }
     wake();
     return true;

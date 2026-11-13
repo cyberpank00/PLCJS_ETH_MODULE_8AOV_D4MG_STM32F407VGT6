@@ -14,10 +14,13 @@
   *   - The aov_set_* / aov_get_* / service functions are called from the
   *     Modbus task; they only store values and wake the AO task.
   *
-  *  No PG_ANA signal on this board: the isolated supply is judged by the
-  *  devices themselves — DAC not answering AND every MCP3008 code at a rail
-  *  (0/1023) = ANA_POWER_FAIL; DAC not answering with a live ADC =
-  *  DAC_COMM_FAIL. Both are re-checked every 100 ms.
+  *  No PG_ANA signal on this board (TZ rev. 2, 7.3): the analog supply is
+  *  judged over SPI. DEVICE_ID is read every 20 ms; two bad reads in a row
+  *  (MISO reads 0 with the isolated side unpowered) = ANA_POWER_FAIL, ADC
+  *  polling and diagnostics stop. While down DEVICE_ID is read every 100 ms;
+  *  two good reads -> full initialisation with the current targets. Silent for
+  *  > 1 s -> DC/DC restart through PVD_CTRL (500 ms off, 50 ms settle), at
+  *  most once per 5 s, counted; DAC_FAIL after 3 restarts without an answer.
   ******************************************************************************
   */
 #ifndef APPLICATION_AOV_MODULE_H
@@ -64,16 +67,17 @@ extern "C" {
 #define AOV_SVC_KEY             200u
 #define AOV_SVC_CHANNEL         201u
 #define AOV_SVC_DAC_CODE        202u
-#define AOV_SVC_ADC_SUM64       203u
-#define AOV_SVC_U_UV_HI         204u
-#define AOV_SVC_U_UV_LO         205u
-#define AOV_SVC_COMMAND         206u
-#define AOV_SVC_RESULT          207u
-#define AOV_SVC_SERIAL_HI       208u
-#define AOV_SVC_SERIAL_LO       209u
-#define AOV_SVC_DATE_HI         210u
-#define AOV_SVC_DATE_LO         211u
-#define AOV_SVC_END             212u
+#define AOV_SVC_ADC_SUM_HI      203u   /* sum of 64 samples, u32 (TZ rev. 2) */
+#define AOV_SVC_ADC_SUM_LO      204u
+#define AOV_SVC_U_UV_HI         205u
+#define AOV_SVC_U_UV_LO         206u
+#define AOV_SVC_COMMAND         207u   /* 1..5 calibration, 6 DC/DC restart  */
+#define AOV_SVC_RESULT          208u
+#define AOV_SVC_SERIAL_HI       209u
+#define AOV_SVC_SERIAL_LO       210u
+#define AOV_SVC_DATE_HI         211u   /* extension: calibration date        */
+#define AOV_SVC_DATE_LO         212u
+#define AOV_SVC_END             213u
 #define AOV_SVC_KEY_MAGIC       0xCA1Bu
 #define AOV_SVC_TIMEOUT_MS      600000u   /* 10 min without service access */
 
@@ -98,6 +102,7 @@ uint16_t aov_ch_status(uint8_t ch);
 uint16_t aov_mod_status(void);
 uint16_t aov_dac_errors(void);
 uint16_t aov_adc_errors(void);
+uint16_t aov_restarts(void);       /* DC/DC restarts, saturating */
 uint16_t aov_dac_code(uint8_t ch);
 uint16_t aov_adc_raw(uint8_t ch);
 uint32_t aov_cal_date(void);

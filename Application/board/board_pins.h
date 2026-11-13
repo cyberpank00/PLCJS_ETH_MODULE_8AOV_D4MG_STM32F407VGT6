@@ -12,7 +12,7 @@
   *  ~15 mA current limit -> 47 Ω + 50 mA fuse -> terminal AVk+. Feedback and
   *  readback are taken at the terminal.
   *  Readback: terminal -> 100k / 33k divider -> MCP3008 CHk (10 bit, VREF =
-  *  5V_ISO).
+  *  5V_ISO, 5.06 V nominal). Channel table = TZ rev. 2, section 2.1.
   *
   *  Pure constants only (no HAL), so the host tests can include it.
   ******************************************************************************
@@ -40,7 +40,7 @@ static const uint8_t BOARD_ADC_MAP[BOARD_CHANNELS] = { 0u, 1u, 2u, 3u, 4u, 5u, 6
 #define BOARD_DAC_VREF_V        2.5f
 #define BOARD_OUT_GAIN          4.74f      /* 1 + 37.4k / 10k               */
 #define BOARD_RB_RATIO          (133.0f / 33.0f)   /* (100k + 33k) / 33k    */
-#define BOARD_ADC_VREF_V        5.0f
+#define BOARD_ADC_VREF_V        5.06f     /* 5V_ISO LDO (TZ rev. 2)        */
 
 #ifdef __cplusplus
 }
