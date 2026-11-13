@@ -65,9 +65,10 @@ void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(DAC_CS_GPIO_Port, DAC_CS_Pin, GPIO_PIN_SET);
   HAL_GPIO_WritePin(MCP_CS_GPIO_Port, MCP_CS_Pin, GPIO_PIN_SET);
 
-  /* Isolated loop supply OFF until the application brings it up in order
-   * (aoc_module_init): the DAC and GPIO expander live on that rail. */
-  HAL_GPIO_WritePin(PVD_CTRL_GPIO_Port, PVD_CTRL_Pin, PVD_CTRL_OFF_LEVEL);
+  /* Isolated ±15 V supply ON (its R67 pull-down keeps it on through an MCU
+   * reset too): the DAC may still hold the outputs from before the reset and
+   * is re-initialised by aov_early_init() within ~20 ms (TZ 7.1). */
+  HAL_GPIO_WritePin(PVD_CTRL_GPIO_Port, PVD_CTRL_Pin, PVD_CTRL_ON_LEVEL);
 
   /* Status LEDs default low. */
   HAL_GPIO_WritePin(GPIOB, AO0_STAT_Pin|AO1_STAT_Pin|AO2_STAT_Pin, GPIO_PIN_RESET);

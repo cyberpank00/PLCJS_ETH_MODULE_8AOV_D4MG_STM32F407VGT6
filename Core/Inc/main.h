@@ -66,9 +66,11 @@ void Error_Handler(void);
 #define FACT_RES_Pin GPIO_PIN_10
 #define FACT_RES_GPIO_Port GPIOE
 
-/* ---- 8AOC analog board (DAC80508 + 8x XTR111 + MCP23S17) ---------------- */
+/* ---- 8AOV analog board (DAC80508 + MCP3008 readback, ±15 V DPBW06F) ----- */
 /* SPI1: SCLK = PA5, MISO = PA6, MOSI = PB5 (all AF5). Configured in spi_bus.c.
- * Both SPI slaves sit behind the digital isolators on the loop-powered side. */
+ * Both SPI slaves sit behind the digital isolators on the isolated side.
+ * MCP_CS (PD8) selects the MCP3008 readback ADC on this board. Wiring tables
+ * of the channels: Application/board/board_pins.h. */
 
 /* Chip-selects (active-low, idle high). */
 #define DAC_CS_Pin          GPIO_PIN_12

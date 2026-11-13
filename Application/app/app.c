@@ -21,14 +21,13 @@
 #include "stm32f4xx_hal.h"
 
 #include "button_module.h"
-#include "calstore.h"
 #include "discovery.h"
 #include "ksz8863.h"
 #include "led_module.h"
 #include "modbus_app.h"
 #include "modbus_tcp_server.h"
 #include "net_id.h"
-#include "aoc_module.h"
+#include "aov_module.h"
 #include "settings.h"
 #include "temp_module.h"
 
@@ -39,37 +38,27 @@ extern struct netif gnetif;
 /* Physical link state from ethernet_link_thread (ethernetif.c). */
 extern volatile uint8_t g_eth_any_link_up;
 
-/* Module accessors implemented in modbus_app.c. */
-uint8_t modbus_app_take_pending_save(void);
-uint8_t modbus_app_take_pending_reboot(void);
-uint8_t modbus_app_take_pending_factory_reset(void);
-uint8_t modbus_app_take_pending_bootloader(void);
-uint8_t modbus_app_take_pending_switch_reset(void);
-uint32_t modbus_app_last_request_tick(void);
 
 /* ---------------------------------------------------------------------------
  * Sub-tasks
  * ------------------------------------------------------------------------- */
 
-/* Output task: 10 ms service tick — applies pending setpoints to the DAC,
- * runs the comms-loss timer, polls the XTR111 error flags / device liveness
- * at the configured period and performs analog-rail power-cycles. All SPI
- * traffic to the isolated side happens here. A Modbus write raises
- * AOC_TASK_FLAG_DIRTY and the wait returns early, so the setpoint is applied
- * immediately instead of on the next tick. */
-static void aoc_task(void* arg)
+/* Output task: the only owner of the isolated SPI bus. Runs every
+ * AOV_TICK_MS (readback cycle <= 5 ms, TZ 6.1) and at once when a Modbus write
+ * raises AOV_TASK_FLAG_WAKE, so a setpoint reaches the DAC within ~1 ms. */
+static void aov_task(void* arg)
 {
     (void)arg;
-    aoc_module_set_task(osThreadGetId());
+    aov_set_task(osThreadGetId());
     for (;;) {
-        aoc_module_tick();
-        (void)osThreadFlagsWait(AOC_TASK_FLAG_DIRTY, osFlagsWaitAny, AOC_TASK_TICK_MS);
+        aov_tick();
+        (void)osThreadFlagsWait(AOV_TASK_FLAG_WAKE, osFlagsWaitAny, AOV_TICK_MS);
     }
 }
 
-/* LED task: 10 ms tick. Drives the main STAT_LED state machine and the four
- * per-channel status LEDs (solid = active, off = inactive, fast blink =
- * converter fault). */
+/* LED task: 10 ms tick. Drives the main STAT_LED state machine and the eight
+ * per-channel status LEDs (solid = OK, off = disabled, fast blink = fault,
+ * slow blink = substitute value / service mode). */
 static void led_task(void* arg)
 {
     (void)arg;
@@ -77,7 +66,7 @@ static void led_task(void* arg)
     uint32_t tick = osKernelGetTickCount();
     for (;;) {
         led_module_tick(period_ms);
-        aoc_module_led_tick(period_ms);
+        aov_led_tick(period_ms);
         tick += period_ms;
         osDelayUntil(tick);
     }
@@ -86,14 +75,15 @@ static void led_task(void* arg)
 /* ---------------------------------------------------------------------------
  * Factory reset routine
  *
- * Order matters: commit defaults to Flash first (HAL_FLASH erase of sector 11
- * blocks the CPU and prevents the LED task from running for ~1-2 s), then
+ * Order matters: commit defaults to Flash first (a journal compaction erases
+ * a sector and blocks the CPU and prevents the LED task from running for ~1-2 s), then
  * play the visual confirmation burst, then reboot. The LED task must already
  * be running when this routine is entered (see app_run()).
  * ------------------------------------------------------------------------- */
 static void perform_factory_reset(void)
 {
-    /* Reset and persist defaults to Flash. */
+    /* Reset network + module parameters and persist them. The calibration is
+     * a separate record and survives. */
     settings_reset_to_defaults();
     settings_save();
 
@@ -107,30 +97,6 @@ static void perform_factory_reset(void)
      * the default 5 Hz cadence (and reasonable headroom at slower settings).
      * The LED keeps blinking the whole time. */
     const uint32_t deadline = HAL_GetTick() + 3500u;
-    while (HAL_GetTick() < deadline) {
-        HAL_IWDG_Refresh(&hiwdg);
-        osDelay(50);
-    }
-    NVIC_SystemReset();
-}
-
-/* ---------------------------------------------------------------------------
- * Emergency calibration erase (two-factor)
- *
- * Entered only after a Modbus arm (register 132 = 0xC1A5) followed by a
- * physical button confirmation. Erases the write-once calibration sector,
- * reverting every slot to identity (gain 1.0, offset 0.0) and re-enabling
- * writes, then reboots for a clean start. The sector erase blocks the CPU for
- * ~1-2 s, so the confirmation blink is started first.
- * ------------------------------------------------------------------------- */
-static void perform_cal_erase(void)
-{
-    led_module_signal_cal_erase();
-    HAL_IWDG_Refresh(&hiwdg);
-
-    (void)calstore_erase();
-
-    const uint32_t deadline = HAL_GetTick() + 1500u;
     while (HAL_GetTick() < deadline) {
         HAL_IWDG_Refresh(&hiwdg);
         osDelay(50);
@@ -229,14 +195,10 @@ static void update_led_state_from_traffic(void)
  * ------------------------------------------------------------------------- */
 void app_run(void)
 {
-    /* Load settings (or defaults) before anything that consumes them. */
+    /* Settings and calibration were loaded by aov_early_init() in main()
+     * (the DAC start values must not wait for the network stack). */
     settings_init();
     settings_t* s = settings_get();
-
-    /* Load write-once calibration coefficients from their dedicated Flash
-     * sector. Un-committed (channel, range) pairs default to identity
-     * (gain 1.0, offset 0.0). Survives factory reset. */
-    calstore_init();
 
     /* Initialise the LED module and spawn its task BEFORE the button check.
      * The factory-reset burst (10 short blinks) is driven by led_module_tick()
@@ -256,7 +218,6 @@ void app_run(void)
     }
 
     /* Initialise the remaining hardware drivers. */
-    aoc_module_init();
     temp_module_init();
     modbus_app_init();
 
@@ -268,13 +229,13 @@ void app_run(void)
      * Ensure KSZ8863 port 3 is in RMII mode (bit 6 of Global Control 4). */
     ksz8863_ensure_rmii_port3();
 
-    /* Spawn the current-output task. The LED task was started earlier so that
+    /* Spawn the voltage-output task. The LED task was started earlier so that
      * the factory-reset burst is visible during the boot-time button-hold
      * path (see above). */
-    const osThreadAttr_t aoc_attr  = {
-        .name = "AOC", .stack_size = 768, .priority = osPriorityHigh
+    const osThreadAttr_t aov_attr  = {
+        .name = "AOV", .stack_size = 1024, .priority = osPriorityHigh
     };
-    osThreadNew(aoc_task, NULL, &aoc_attr);
+    osThreadNew(aov_task, NULL, &aov_attr);
 
     /* Spawn Modbus TCP server. */
     modbus_tcp_server_start();
@@ -289,18 +250,14 @@ void app_run(void)
     for (;;) {
         HAL_IWDG_Refresh(&hiwdg);
 
-        /* Two-factor emergency calibration erase: a Modbus arm plus a physical
-         * button confirmation within the arming window. While armed, the LED
-         * shows a distinct pattern instead of the traffic state. */
-        if (modbus_app_cal_erase_armed()) {
-            led_module_set_state(LED_STATE_CAL_ARMED);
-            if (button_is_pressed() && button_wait_held(CAL_ERASE_CONFIRM_MS)) {
-                modbus_app_clear_cal_erase_arm();
-                perform_cal_erase();
-                /* Not reached. */
-            }
-        } else {
-            update_led_state_from_traffic();
+        update_led_state_from_traffic();
+
+        /* Calibration save (service command 4): Flash work stays out of the
+         * Modbus and tcpip threads. */
+        calib_rec_t rec;
+        if (aov_take_pending_cal_save(&rec)) {
+            HAL_IWDG_Refresh(&hiwdg);
+            aov_cal_save_done(calib_save(&rec));
         }
 
         if (modbus_app_take_pending_save()) {

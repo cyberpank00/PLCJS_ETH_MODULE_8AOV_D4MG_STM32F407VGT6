@@ -490,7 +490,7 @@ err_t ethernetif_init(struct netif *netif)
 
 #if LWIP_NETIF_HOSTNAME
   /* Initialize interface hostname */
-  netif->hostname = "PLCJS-ETH-8AOC";
+  netif->hostname = "PLCJS-ETH-8AOV";
 #endif /* LWIP_NETIF_HOSTNAME */
 
   /*

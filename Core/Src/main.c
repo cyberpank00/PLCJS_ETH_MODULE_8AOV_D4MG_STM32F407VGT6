@@ -25,6 +25,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "aov_module.h"
 #include "ksz8863.h"
 /* USER CODE END Includes */
 
@@ -92,6 +93,10 @@ int main(void)
   MX_GPIO_Init();
   MX_IWDG_Init();
   /* USER CODE BEGIN 2 */
+  /* 8AOV: settings + calibration, DAC soft reset and the start values before
+   * anything slow (TZ 7.1: <= 200 ms from reset to the start state). */
+  aov_early_init();
+
   /* KSZ8863 boot policy: hardware-reset the switch only on a cold boot
    * (power-on / brown-out). On warm reboots (soft reset, IWDG, NRST) the
    * switch keeps forwarding pass-through traffic between its external ports

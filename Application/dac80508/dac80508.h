@@ -1,24 +1,25 @@
 /**
   ******************************************************************************
   * @file    dac80508.h
-  * @brief   Driver for the TI DAC80508 (8-channel, 16-bit, internal 2.5 V
-  *          reference) that drives the eight XTR111 current transmitters.
+  * @brief   Driver for the TI DAC80508Z (8-channel, 16-bit, internal 2.5 V
+  *          reference) on the isolated side of the 8AOV board.
   *
-  *  Wiring on the 8AOC board: the DAC sits on the isolated, loop-powered side
-  *  (3V3_DAC from the URB2424S rail), SPI1 through the CA-IS37xx isolators,
-  *  CS = DAC_CS. OUTn feeds the SET input of XTR111 channel n; with
-  *  R_SET = 1.1 kΩ the transmitter sources  I = 10 · V_OUT / R_SET, so the
-  *  0…2.5 V DAC span maps onto 0…22.7 mA.
-  *
-  *  Configuration used: internal reference on, REF-DIV /1, buffer gain ×1 on
-  *  every channel (0…2.5 V), asynchronous update (each DAC write takes effect
-  *  immediately), SDO enabled for register readback, CRC off.
-  *
-  *  SPI frames are 24 bits, MSB first, CS low for the whole frame, data latched
-  *  on the falling SCLK edge (SPI mode 1):
-  *      [23] R/W (1 = read)  [22:20] 0  [19:16] register  [15:0] data
-  *  A read returns the register contents in the frame that FOLLOWS the read
-  *  command (clock a NOP to fetch it).
+  *  Checked against SLASEL1 (TZ section 4):
+  *   - SPI mode 1, 24-bit frames, MSB first, CS low for the whole frame:
+  *       [23] R/W (1 = read)  [22:20] 0  [19:16] register  [15:0] data.
+  *     A read returns the register in the frame that FOLLOWS the read command.
+  *   - DEVICE_ID (0x01): D15 0, D14:12 resolution (000 = 16 bit), D11:8 = 1000
+  *     (8 channels), D7 reset mode (0 = Z, reset to zero), D6:2 = 00101,
+  *     D1:0 version (varies) -> (id & 0xFFFC) == 0x0814 for a DAC80508Z.
+  *   - CONFIG (0x03) = 0x0000: internal reference on (REF-PWDWN 0), SDO
+  *     enabled (DSDO 0: driven while CS is low, tri-stated while CS is high),
+  *     CRC off, all channels powered.
+  *   - GAIN (0x04) = 0x0000: REF-DIV off (/1), BUFF-GAIN ×1 -> 0..2.5 V.
+  *   - SYNC (0x02) = 0x0000: asynchronous update on every DACn write.
+  *   - STATUS (0x07) bit 0 REF-ALM: reference headroom alarm.
+  *   - TRIGGER (0x05) SOFT-RESET = 0b1010.
+  *  CRC on the SPI frame is available but not used (the periodic register
+  *  readback covers corruption, see aov_module.c).
   ******************************************************************************
   */
 #ifndef APPLICATION_DAC80508_H
@@ -45,29 +46,30 @@ extern "C" {
 #define DAC80508_REG_STATUS         0x07u
 #define DAC80508_REG_DAC0           0x08u   /* DACn = 0x08 + n */
 
-/* CONFIG: [10] ALM-SEL [9] ALM-EN [8] CRC-EN [7:0] DAC-PDN (1 = power down). */
-#define DAC80508_CONFIG_DEFAULT     0x0000u
-/* GAIN: [8] REF-DIV (1 = /2) [7:0] BUFF-GAIN (1 = ×2). ×1 everywhere. */
-#define DAC80508_GAIN_X1_ALL        0x0000u
-/* TRIGGER: [4] LDAC, [3:0] SOFT-RESET = 0b1010. */
+#define DAC80508_DEVICE_ID_MASK     0xFFFCu
+#define DAC80508_DEVICE_ID_Z        0x0814u
+#define DAC80508_CONFIG_VALUE       0x0000u
+#define DAC80508_GAIN_VALUE         0x0000u
+#define DAC80508_SYNC_VALUE         0x0000u
+#define DAC80508_STATUS_REF_ALM     0x0001u
 #define DAC80508_TRIGGER_SOFT_RESET 0x000Au
 
-/** Bring the SPI bus up and configure the DAC (soft reset, CONFIG, GAIN).
- *  The isolated rail must already be up. Returns false if the readback of the
- *  GAIN register does not match — device absent or unpowered. */
+/** Bring the SPI bus up (idempotent). */
+void dac80508_bus_init(void);
+
+/** Soft reset, DEVICE_ID check, CONFIG/GAIN/SYNC with read-back. All outputs
+ *  are at zero code afterwards (Z variant). Returns false if the device does
+ *  not answer correctly. Blocks ~1 ms. */
 bool dac80508_init(void);
 
-/** Write one channel code (0..65535); takes effect immediately. */
-void dac80508_set_code(uint8_t ch, uint16_t code);
+/** Write one DAC channel (0..7, device numbering); takes effect at once. */
+void dac80508_set_code(uint8_t dac_ch, uint16_t code);
 
-/** Write the same code to all eight channels in one frame (BRDCAST). */
-void dac80508_set_all(uint16_t code);
-
-/** Read back a register; used for liveness checks and diagnostics. */
 uint16_t dac80508_read_reg(uint8_t reg);
+void     dac80508_write_reg(uint8_t reg, uint16_t data);
 
-/** True if the device answers (GAIN readback matches the configured value). */
-bool dac80508_alive(void);
+/** True if DEVICE_ID identifies a DAC80508Z. */
+bool dac80508_id_ok(void);
 
 #ifdef __cplusplus
 }

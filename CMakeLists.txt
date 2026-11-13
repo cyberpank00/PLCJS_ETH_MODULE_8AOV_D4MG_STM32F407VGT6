@@ -19,7 +19,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # Set the project name
-set(CMAKE_PROJECT_NAME PLCJS_ETH_MODULE_8AOC_D4MG_STM32F407VGT6)
+set(CMAKE_PROJECT_NAME PLCJS_ETH_MODULE_8AOV_D4MG_STM32F407VGT6)
 
 # Enable compile command to ease indexing with e.g. clangd
 set(CMAKE_EXPORT_COMPILE_COMMANDS TRUE)
@@ -65,15 +65,18 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Application/discovery/discovery.c
     Application/addr_probe/addr_probe.c
     Application/settings/settings.c
-    Application/calstore/calstore.c
+    Application/calib/calib.c
+    Application/nvstore/nvstore.c
+    Application/nvstore/nvstore_flash.c
     Application/modbus/modbus_app.c
     Application/modbus/modbus_tcp_server.c
     Application/fw_header/fw_header.c
-    # Analog current-output front-end
+    # Analog voltage-output front-end
     Application/spi/spi_bus.c
     Application/dac80508/dac80508.c
-    Application/mcp23s17/mcp23s17.c
-    Application/aoc/aoc_module.c
+    Application/mcp3008/mcp3008.c
+    Application/aov/aov_math.c
+    Application/aov/aov_module.c
     # Third-party
     Application/third_party/nanomodbus/nanomodbus.c
 )
@@ -89,13 +92,15 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     Application/discovery
     Application/addr_probe
     Application/settings
-    Application/calstore
+    Application/calib
+    Application/nvstore
+    Application/board
     Application/modbus
     Application/fw_header
     Application/spi
     Application/dac80508
-    Application/mcp23s17
-    Application/aoc
+    Application/mcp3008
+    Application/aov
     Application/third_party/nanomodbus
 )
 

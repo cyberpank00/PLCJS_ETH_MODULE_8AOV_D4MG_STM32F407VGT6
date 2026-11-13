@@ -1,540 +1,236 @@
 /**
   ******************************************************************************
   * @file    modbus_app.c
-  * @brief   Modbus register-map adapter for the 8AOC module (see modbus_app.h).
+  * @brief   Modbus register-map adapter for the 8AOV module (see modbus_app.h).
   ******************************************************************************
   */
 
 #include "modbus_app.h"
 
-#include <string.h>
-
-#include "cmsis_os.h"
 #include "stm32f4xx_hal.h"
 
-#include "calstore.h"
+#include "aov_module.h"
 #include "fw_header.h"
 #include "led_module.h"
-#include "aoc_module.h"
 #include "settings.h"
 #include "temp_module.h"
 
-/* ---------------------------------------------------------------------------
- * Firmware version — derived from FW_VERSION_VALUE (set via CMake FW_VERSION,
- * encoding (major << 8) | minor) so there is a single source of truth shared
- * with the firmware header. Bumping FW_VERSION in CMakeLists updates both the
- * fw_header and the Modbus-reported version (IR120/IR121).
- * ------------------------------------------------------------------------- */
 #define FW_VER_MAJOR    ((FW_VERSION_VALUE >> 8u) & 0xFFu)
 #define FW_VER_MINOR    (FW_VERSION_VALUE & 0xFFu)
 
-/* ---------------------------------------------------------------------------
- * Pending action flags driven by special holding-register triggers.
- * ------------------------------------------------------------------------- */
-static volatile uint8_t s_pending_save           = 0u;
-static volatile uint8_t s_pending_reboot         = 0u;
-static volatile uint8_t s_pending_factory_reset  = 0u;
-static volatile uint8_t s_pending_bootloader     = 0u;
-static volatile uint8_t s_pending_switch_reset   = 0u;
-static volatile uint32_t s_last_request_tick     = 0u;
-
-/* Emergency calibration-erase arming (two-factor with the physical button). */
-static volatile uint8_t  s_cal_erase_armed    = 0u;
-static volatile uint32_t s_cal_erase_arm_tick = 0u;
+static volatile uint8_t  s_pending_save;
+static volatile uint8_t  s_pending_reboot;
+static volatile uint8_t  s_pending_factory_reset;
+static volatile uint8_t  s_pending_bootloader;
+static volatile uint8_t  s_pending_switch_reset;
+static volatile uint32_t s_last_request_tick;
 
 void modbus_app_init(void)
 {
-    s_pending_save          = 0u;
-    s_pending_reboot        = 0u;
-    s_pending_factory_reset = 0u;
-    s_pending_bootloader    = 0u;
-    s_pending_switch_reset  = 0u;
-    s_last_request_tick     = 0u;
-    s_cal_erase_armed       = 0u;
-    s_cal_erase_arm_tick    = 0u;
+    s_pending_save = s_pending_reboot = s_pending_factory_reset = 0u;
+    s_pending_bootloader = s_pending_switch_reset = 0u;
+    s_last_request_tick = HAL_GetTick();   /* comms-loss timing starts at boot */
 }
 
-uint8_t modbus_app_cal_erase_armed(void)
-{
-    if (s_cal_erase_armed == 0u) { return 0u; }
-    if ((HAL_GetTick() - s_cal_erase_arm_tick) > CAL_ERASE_ARM_WINDOW_MS) {
-        s_cal_erase_armed = 0u;      /* window expired */
-        return 0u;
-    }
-    return 1u;
-}
-
-void modbus_app_clear_cal_erase_arm(void)
-{
-    s_cal_erase_armed = 0u;
-}
-
-void modbus_app_notify_request(void)      { s_last_request_tick = HAL_GetTick(); }
+void modbus_app_notify_request(void)        { s_last_request_tick = HAL_GetTick(); }
 uint32_t modbus_app_last_request_tick(void) { return s_last_request_tick; }
 
-uint8_t modbus_app_take_pending_save(void)
-{
-    uint8_t v = s_pending_save; s_pending_save = 0u; return v;
-}
-uint8_t modbus_app_take_pending_reboot(void)
-{
-    uint8_t v = s_pending_reboot; s_pending_reboot = 0u; return v;
-}
-uint8_t modbus_app_take_pending_factory_reset(void)
-{
-    uint8_t v = s_pending_factory_reset; s_pending_factory_reset = 0u; return v;
-}
-uint8_t modbus_app_take_pending_bootloader(void)
-{
-    uint8_t v = s_pending_bootloader; s_pending_bootloader = 0u; return v;
-}
-uint8_t modbus_app_take_pending_switch_reset(void)
-{
-    uint8_t v = s_pending_switch_reset; s_pending_switch_reset = 0u; return v;
-}
-
-/* ---------------------------------------------------------------------------
- * float32 <-> register-pair helpers (HIGH word first).
- * ------------------------------------------------------------------------- */
-static uint16_t float_word(float f, uint8_t word)
-{
-    uint32_t b;
-    memcpy(&b, &f, sizeof(b));
-    return (word == 0u) ? (uint16_t)(b >> 16) : (uint16_t)(b & 0xFFFFu);
-}
-
-static float float_set_word(float f, uint8_t word, uint16_t v)
-{
-    uint32_t b;
-    memcpy(&b, &f, sizeof(b));
-    if (word == 0u) {
-        b = (b & 0x0000FFFFu) | ((uint32_t)v << 16);
-    } else {
-        b = (b & 0xFFFF0000u) | (uint32_t)v;
-    }
-    float o;
-    memcpy(&o, &b, sizeof(o));
-    return o;
-}
-
-/* ---------------------------------------------------------------------------
- * Address-range helpers.
- * ------------------------------------------------------------------------- */
-/* Compact block 0..55: address = group*8 + ch. */
-static bool in_ch_block(uint16_t a, uint8_t* group, uint8_t* ch)
-{
-    if (a >= MB_HR_CH_BASE + MB_HR_CH_GROUPS * MB_AO_CHANNELS) { return false; }
-    const uint16_t rel = (uint16_t)(a - MB_HR_CH_BASE);
-    *group = (uint8_t)(rel / MB_AO_CHANNELS);
-    *ch    = (uint8_t)(rel % MB_AO_CHANNELS);
-    return true;
-}
-
-/* Calibration block 540 + ch*4 + {gain w0, gain w1, off w0, off w1}. */
-static bool in_ao_cal(uint16_t a, uint8_t* ch, bool* is_offset, uint8_t* word)
-{
-    if (a < MB_HR_AO_CAL_BASE) { return false; }
-    const uint16_t rel = (uint16_t)(a - MB_HR_AO_CAL_BASE);
-    if (rel >= MB_AO_CHANNELS * MB_HR_AO_CAL_STRIDE) { return false; }
-    *ch        = (uint8_t)(rel / MB_HR_AO_CAL_STRIDE);
-    const uint8_t idx = (uint8_t)(rel % MB_HR_AO_CAL_STRIDE);
-    *is_offset = (idx >= 2u);
-    *word      = (uint8_t)(idx & 1u);
-    return true;
-}
-
-/* Nominal R_SET (620..621) / V_REF (622..623): sel 0 = rset, 1 = vref. */
-static bool in_nominal(uint16_t a, uint8_t* sel, uint8_t* word)
-{
-    if (a < MB_HR_RSET_BASE || a > (uint16_t)(MB_HR_VREF_BASE + 1u)) { return false; }
-    const uint16_t rel = (uint16_t)(a - MB_HR_RSET_BASE);
-    *sel  = (uint8_t)(rel / 2u);
-    *word = (uint8_t)(rel & 1u);
-    return true;
-}
-
-static float* nominal_ptr(settings_t* s, uint8_t sel)
-{
-    return (sel == 0u) ? &s->rset_nominal : &s->vref_nominal;
-}
+#define TAKE(flag) do { const uint8_t v = (flag); (flag) = 0u; return v; } while (0)
+uint8_t modbus_app_take_pending_save(void)          { TAKE(s_pending_save); }
+uint8_t modbus_app_take_pending_reboot(void)        { TAKE(s_pending_reboot); }
+uint8_t modbus_app_take_pending_factory_reset(void) { TAKE(s_pending_factory_reset); }
+uint8_t modbus_app_take_pending_bootloader(void)    { TAKE(s_pending_bootloader); }
+uint8_t modbus_app_take_pending_switch_reset(void)  { TAKE(s_pending_switch_reset); }
 
 /* ---------------------------------------------------------------------------
  * Reads
  * ------------------------------------------------------------------------- */
-static uint16_t read_input(uint16_t address)
+static bool in(uint16_t a, uint16_t base, uint16_t n) { return a >= base && a < (uint16_t)(base + n); }
+
+static uint16_t read_input(uint16_t a)
 {
-    if (address >= MB_IR_AO_BASE && address < MB_IR_AO_END) {
-        const aoc_channel_status_t* st;
+    if (in(a, MB_IR_READBACK_MV, 8u)) { return (uint16_t)aov_readback_mv((uint8_t)(a - MB_IR_READBACK_MV)); }
+    if (in(a, MB_IR_ACTUAL_S7, 8u))   { return (uint16_t)aov_actual_s7((uint8_t)(a - MB_IR_ACTUAL_S7)); }
+    if (in(a, MB_IR_CH_STATUS, 8u))   { return aov_ch_status((uint8_t)(a - MB_IR_CH_STATUS)); }
+    if (in(a, MB_IR_DAC_CODE, 8u))    { return aov_dac_code((uint8_t)(a - MB_IR_DAC_CODE)); }
+    if (in(a, MB_IR_ADC_RAW, 8u))     { return aov_adc_raw((uint8_t)(a - MB_IR_ADC_RAW)); }
 
-        if (address < MB_IR_AO_FLAGS) {
-            const uint16_t rel = (uint16_t)(address - MB_IR_AO_CURRENT);
-            st = aoc_module_get_status((uint8_t)(rel / 2u));
-            if (st == NULL) { return 0u; }
-            return float_word(st->i_cmd_ma, (uint8_t)(rel & 1u));
-        }
-        if (address < MB_IR_AO_CODE) {
-            st = aoc_module_get_status((uint8_t)(address - MB_IR_AO_FLAGS));
-            if (st == NULL) { return 0u; }
-            uint16_t f = 0u;
-            if (st->enabled)     { f |= MB_AO_FLAG_ENABLED; }
-            if (st->output_on)   { f |= MB_AO_FLAG_OUTPUT_ON; }
-            if (st->fault)       { f |= MB_AO_FLAG_FAULT; }
-            if (st->loss_active) { f |= MB_AO_FLAG_LOSS; }
-            f |= (uint16_t)((uint16_t)st->fault_code << 8);
-            return f;
-        }
-        if (address < MB_IR_AO_RAIL_ON) {
-            st = aoc_module_get_status((uint8_t)(address - MB_IR_AO_CODE));
-            return (st != NULL) ? st->dac_code : 0u;
-        }
-        if (address == MB_IR_AO_RAIL_ON)     { return aoc_module_loop_power_on(); }
-        if (address == MB_IR_AO_LOSS_ACTIVE) { return aoc_module_loss_active() ? 1u : 0u; }
-        return 0u;
-    }
-
-    switch (address) {
+    switch (a) {
+    case MB_IR_MOD_STATUS:   return aov_mod_status();
+    case MB_IR_DAC_ERRORS:   return aov_dac_errors();
+    case MB_IR_ADC_ERRORS:   return aov_adc_errors();
+    case MB_IR_CAL_DATE_HI:  return (uint16_t)(aov_cal_date() >> 16);
+    case MB_IR_CAL_DATE_LO:  return (uint16_t)(aov_cal_date() & 0xFFFFu);
+    case MB_IR_SERIAL_HI:    return (uint16_t)(aov_cal_serial() >> 16);
+    case MB_IR_SERIAL_LO:    return (uint16_t)(aov_cal_serial() & 0xFFFFu);
     case MB_IR_FW_VER_MAJOR: return FW_VER_MAJOR;
     case MB_IR_FW_VER_MINOR: return FW_VER_MINOR;
     case MB_IR_UPTIME_LO:    return (uint16_t)((HAL_GetTick() / 1000u) & 0xFFFFu);
     case MB_IR_UPTIME_HI:    return (uint16_t)(((HAL_GetTick() / 1000u) >> 16u) & 0xFFFFu);
-    case MB_IR_MODULE_ID:    return MODULE_ID_08AOC;
+    case MB_IR_MODULE_ID:    return MODULE_ID_08AOV;
     case MB_IR_TEMPERATURE:  return (uint16_t)temp_module_read_decicelsius();
-    case MB_IR_CAL_LOCK:     return (uint16_t)(calstore_lock_mask() & 0xFFFFu);
-    case MB_IR_SAVE_COUNT:      return settings_save_count();
-    case MB_IR_SAVE_RESULT:     return settings_save_result();
+    case MB_IR_SAVE_COUNT:   return settings_save_count();
+    case MB_IR_SAVE_RESULT:  return settings_save_result();
     default:                 return 0u;
     }
 }
 
-static bool input_address_valid(uint16_t address)
+static bool input_address_valid(uint16_t a)
 {
-    if (address >= MB_IR_AO_BASE && address < MB_IR_AO_END) { return true; }
-    switch (address) {
-    case MB_IR_FW_VER_MAJOR:
-    case MB_IR_FW_VER_MINOR:
-    case MB_IR_UPTIME_LO:
-    case MB_IR_UPTIME_HI:
-    case MB_IR_MODULE_ID:
-    case MB_IR_TEMPERATURE:
-    case MB_IR_CAL_LOCK:
-    case MB_IR_SAVE_COUNT:
-    case MB_IR_SAVE_RESULT:
-        return true;
-    default:
-        return false;
-    }
+    if (in(a, MB_IR_READBACK_MV, MB_IR_AO_END - MB_IR_READBACK_MV)) { return true; }
+    return (a >= MB_IR_FW_VER_MAJOR && a <= MB_IR_UPTIME_HI) ||
+           a == MB_IR_MODULE_ID || a == MB_IR_TEMPERATURE ||
+           a == MB_IR_SAVE_COUNT || a == MB_IR_SAVE_RESULT;
 }
 
-static uint16_t read_holding(uint16_t address)
+static uint16_t read_holding(uint16_t a)
 {
     settings_t* s = settings_get();
 
-    uint8_t group, ch, sel, word;
-    bool is_offset;
+    if (in(a, MB_HR_SETPOINT_S7, 8u)) { return (uint16_t)aov_get_setpoint_s7((uint8_t)(a - MB_HR_SETPOINT_S7)); }
+    if (in(a, MB_HR_SETPOINT_MV, 8u)) {
+        return (uint16_t)aom_s7_to_mv(aov_get_setpoint_s7((uint8_t)(a - MB_HR_SETPOINT_MV)));
+    }
+    if (in(a, MB_HR_SUBST_S7, 8u))    { return (uint16_t)s->par.subst[a - MB_HR_SUBST_S7]; }
+    if (in(a, MB_HR_PAR_BASE, MB_HR_PAR_COUNT)) { return (&s->par.ch_mask)[a - MB_HR_PAR_BASE]; }
+    if (in(a, AOV_SVC_BASE, AOV_SVC_END - AOV_SVC_BASE)) { return aov_service_read(a); }
 
-    if (in_ch_block(address, &group, &ch)) {
-        switch (group) {
-        case MB_HR_CH_GROUP_SETPOINT:    return (uint16_t)aoc_module_get_setpoint_i16(ch);
-        case MB_HR_CH_GROUP_SCALE_LO:    return s->ch_scale_lo_ua[ch];
-        case MB_HR_CH_GROUP_SCALE_HI:    return s->ch_scale_hi_ua[ch];
-        case MB_HR_CH_GROUP_ENABLED:     return s->ch_enabled[ch];
-        case MB_HR_CH_GROUP_LOSS_MODE:   return s->ch_loss_mode[ch];
-        case MB_HR_CH_GROUP_SAFE_UA:     return s->ch_safe_ua[ch];
-        case MB_HR_CH_GROUP_SETPOINT_UA: {
-            const aoc_channel_status_t* st = aoc_module_get_status(ch);
-            return (st != NULL) ? st->setpoint_ua : 0u;
-        }
-        default:                         return 0u;
-        }
-    }
-    if (in_ao_cal(address, &ch, &is_offset, &word)) {
-        const float v = is_offset ? calstore_offset(ch, 0u) : calstore_gain(ch, 0u);
-        return float_word(v, word);
-    }
-    if (in_nominal(address, &sel, &word)) {
-        return float_word(*nominal_ptr(s, sel), word);
-    }
-
-    switch (address) {
-    case MB_HR_LOSS_TIMEOUT:      return s->loss_timeout_x100ms;
+    switch (a) {
     case MB_HR_LED_MODE:          return s->led_mode;
     case MB_HR_SLAVE_ID:          return s->modbus_slave_id;
     case MB_HR_TCP_PORT:          return s->modbus_tcp_port;
-    case MB_HR_POLL_MS:           return s->poll_ms;
-
-    case MB_HR_IP_BASE + 0u:      return s->ip[0];
-    case MB_HR_IP_BASE + 1u:      return s->ip[1];
-    case MB_HR_IP_BASE + 2u:      return s->ip[2];
-    case MB_HR_IP_BASE + 3u:      return s->ip[3];
-
-    case MB_HR_NETMASK_BASE + 0u: return s->netmask[0];
-    case MB_HR_NETMASK_BASE + 1u: return s->netmask[1];
-    case MB_HR_NETMASK_BASE + 2u: return s->netmask[2];
-    case MB_HR_NETMASK_BASE + 3u: return s->netmask[3];
-
-    case MB_HR_GATEWAY_BASE + 0u: return s->gateway[0];
-    case MB_HR_GATEWAY_BASE + 1u: return s->gateway[1];
-    case MB_HR_GATEWAY_BASE + 2u: return s->gateway[2];
-    case MB_HR_GATEWAY_BASE + 3u: return s->gateway[3];
-
     case MB_HR_USE_DHCP:          return s->use_dhcp;
-
-    case MB_HR_TRIG_SAVE:
-    case MB_HR_TRIG_REBOOT:
-    case MB_HR_TRIG_FACTORY_RESET:
-    case MB_HR_CAL_COMMIT:
-    case MB_HR_CAL_ERASE_ARM:      return 0u;
-
     case MB_HR_TEMPERATURE:       return (uint16_t)temp_module_read_decicelsius();
-
-    default:                      return 0u;
+    default:                      break;
     }
+    if (in(a, MB_HR_IP_BASE, 4u))      { return s->ip[a - MB_HR_IP_BASE]; }
+    if (in(a, MB_HR_NETMASK_BASE, 4u)) { return s->netmask[a - MB_HR_NETMASK_BASE]; }
+    if (in(a, MB_HR_GATEWAY_BASE, 4u)) { return s->gateway[a - MB_HR_GATEWAY_BASE]; }
+    return 0u;   /* triggers read 0 */
+}
+
+static bool holding_address_valid(uint16_t a)
+{
+    return a < MB_HR_OUT_END ||
+           (a >= MB_HR_LED_MODE && a <= MB_HR_TRIG_FACTORY_RESET) ||
+           a == MB_HR_TEMPERATURE ||
+           in(a, MB_HR_PAR_BASE, MB_HR_PAR_COUNT + 1u) ||
+           in(a, AOV_SVC_BASE, AOV_SVC_END - AOV_SVC_BASE);
 }
 
 /* ---------------------------------------------------------------------------
  * Writes
  * ------------------------------------------------------------------------- */
-static nmbs_error apply_holding_write(uint16_t address, uint16_t value)
+static nmbs_error apply_holding_write(uint16_t a, uint16_t v)
 {
     settings_t* s = settings_get();
 
-    uint8_t group, ch, sel, word;
-    bool is_offset;
-
-    if (in_ch_block(address, &group, &ch)) {
-        switch (group) {
-        case MB_HR_CH_GROUP_SETPOINT:
-            aoc_module_set_setpoint_i16(ch, (int16_t)value);
-            return NMBS_ERROR_NONE;           /* live value, no config re-apply */
-        case MB_HR_CH_GROUP_SETPOINT_UA:
-            if (value > SETTINGS_SCALE_MAX_UA) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
-            aoc_module_set_setpoint_ua(ch, value);
-            return NMBS_ERROR_NONE;
-        case MB_HR_CH_GROUP_SCALE_LO:
-            /* Must stay below the current high threshold. Write the high one
-             * first when moving the whole span upwards. */
-            if (value > SETTINGS_SCALE_MAX_UA || value >= s->ch_scale_hi_ua[ch]) {
-                return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE;
-            }
-            s->ch_scale_lo_ua[ch] = value;
-            break;
-        case MB_HR_CH_GROUP_SCALE_HI:
-            if (value > SETTINGS_SCALE_MAX_UA || value <= s->ch_scale_lo_ua[ch]) {
-                return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE;
-            }
-            s->ch_scale_hi_ua[ch] = value;
-            break;
-        case MB_HR_CH_GROUP_ENABLED:
-            if (value > 1u) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
-            s->ch_enabled[ch] = (uint8_t)value;
-            break;
-        case MB_HR_CH_GROUP_LOSS_MODE:
-            if (value > SETTINGS_LOSS_OFF) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
-            s->ch_loss_mode[ch] = (uint8_t)value;
-            break;
-        case MB_HR_CH_GROUP_SAFE_UA:
-            if (value > SETTINGS_SCALE_MAX_UA) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
-            s->ch_safe_ua[ch] = value;
-            break;
-        default:
-            return NMBS_EXCEPTION_ILLEGAL_DATA_ADDRESS;
-        }
-        aoc_module_apply_config();
+    if (in(a, MB_HR_SETPOINT_S7, 8u)) { aov_set_setpoint_s7((uint8_t)(a - MB_HR_SETPOINT_S7), (int16_t)v); return NMBS_ERROR_NONE; }
+    if (in(a, MB_HR_SETPOINT_MV, 8u)) { aov_set_setpoint_mv((uint8_t)(a - MB_HR_SETPOINT_MV), (int16_t)v); return NMBS_ERROR_NONE; }
+    if (in(a, MB_HR_SUBST_S7, 8u)) {
+        if ((int16_t)v < 0 || (int16_t)v > AOM_S7_MAX) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
+        s->par.subst[a - MB_HR_SUBST_S7] = (int16_t)v;
+        aov_params_changed();
+        return NMBS_ERROR_NONE;
+    }
+    if (in(a, MB_HR_PAR_BASE, MB_HR_PAR_COUNT)) {
+        if (!settings_param_valid((uint16_t)(a - MB_HR_PAR_BASE), v)) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
+        (&s->par.ch_mask)[a - MB_HR_PAR_BASE] = v;
+        aov_params_changed();
+        return NMBS_ERROR_NONE;
+    }
+    if (a == MB_HR_PAR_DEFAULTS) {
+        if (v == MODBUS_TRIG_PARAM_DEFAULTS) { settings_params_defaults(&s->par); aov_params_changed(); }
+        else if (v != 0u) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
+        return NMBS_ERROR_NONE;
+    }
+    if (in(a, AOV_SVC_BASE, AOV_SVC_END - AOV_SVC_BASE)) {
+        return aov_service_write(a, v) ? NMBS_ERROR_NONE : NMBS_EXCEPTION_ILLEGAL_DATA_VALUE;
+    }
+    if (in(a, MB_HR_IP_BASE, 4u) || in(a, MB_HR_NETMASK_BASE, 4u) || in(a, MB_HR_GATEWAY_BASE, 4u)) {
+        if (v > 255u) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
+        uint8_t* p = in(a, MB_HR_IP_BASE, 4u) ? &s->ip[a - MB_HR_IP_BASE]
+                   : in(a, MB_HR_NETMASK_BASE, 4u) ? &s->netmask[a - MB_HR_NETMASK_BASE]
+                   : &s->gateway[a - MB_HR_GATEWAY_BASE];
+        *p = (uint8_t)v;
         return NMBS_ERROR_NONE;
     }
 
-    if (in_ao_cal(address, &ch, &is_offset, &word)) {
-        /* Write-once: reject any change to an already committed slot. */
-        if (calstore_is_locked(ch, 0u)) {
-            return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE;
-        }
-        const float cur     = is_offset ? calstore_offset(ch, 0u) : calstore_gain(ch, 0u);
-        const float patched = float_set_word(cur, word, value);
-        const bool  ok      = is_offset ? calstore_set_offset(ch, 0u, patched)
-                                        : calstore_set_gain(ch, 0u, patched);
-        if (ok) { aoc_module_apply_config(); }   /* preview takes effect on the output */
-        return ok ? NMBS_ERROR_NONE : NMBS_EXCEPTION_ILLEGAL_DATA_VALUE;
-    }
-
-    if (in_nominal(address, &sel, &word)) {
-        float* p = nominal_ptr(s, sel);
-        *p = float_set_word(*p, word, value);
-        aoc_module_apply_config();
-        return NMBS_ERROR_NONE;
-    }
-
-    switch (address) {
-    case MB_HR_LOSS_TIMEOUT:
-        if (value > MB_LOSS_TIMEOUT_MAX) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
-        s->loss_timeout_x100ms = value;
-        aoc_module_apply_config();
-        break;
-
-    case MB_HR_POLL_MS:
-        if (value < SETTINGS_POLL_MS_MIN || value > SETTINGS_POLL_MS_MAX) {
-            return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE;
-        }
-        s->poll_ms = value;
-        aoc_module_apply_config();
-        break;
-
+    switch (a) {
     case MB_HR_LED_MODE:
-        if (value > (uint16_t)LED_MODE_STATE_MACHINE) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
-        s->led_mode = value;
-        led_module_set_mode((uint8_t)value);
+        if (v > (uint16_t)LED_MODE_STATE_MACHINE) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
+        s->led_mode = v;
+        led_module_set_mode((uint8_t)v);
         break;
-
     case MB_HR_SLAVE_ID:
-        if (value < 1u || value > 247u) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
-        s->modbus_slave_id = (uint8_t)value;
+        if (v < 1u || v > 247u) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
+        s->modbus_slave_id = (uint8_t)v;
         break;
-
     case MB_HR_TCP_PORT:
-        if (value == 0u) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
-        s->modbus_tcp_port = value;
+        if (v == 0u) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
+        s->modbus_tcp_port = v;
         break;
-
-    case MB_HR_IP_BASE + 0u: case MB_HR_IP_BASE + 1u:
-    case MB_HR_IP_BASE + 2u: case MB_HR_IP_BASE + 3u:
-        if (value > 255u) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
-        s->ip[address - MB_HR_IP_BASE] = (uint8_t)value;
-        break;
-
-    case MB_HR_NETMASK_BASE + 0u: case MB_HR_NETMASK_BASE + 1u:
-    case MB_HR_NETMASK_BASE + 2u: case MB_HR_NETMASK_BASE + 3u:
-        if (value > 255u) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
-        s->netmask[address - MB_HR_NETMASK_BASE] = (uint8_t)value;
-        break;
-
-    case MB_HR_GATEWAY_BASE + 0u: case MB_HR_GATEWAY_BASE + 1u:
-    case MB_HR_GATEWAY_BASE + 2u: case MB_HR_GATEWAY_BASE + 3u:
-        if (value > 255u) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
-        s->gateway[address - MB_HR_GATEWAY_BASE] = (uint8_t)value;
-        break;
-
     case MB_HR_USE_DHCP:
-        if (value > NET_MODE_LINKLOCAL) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
-        s->use_dhcp = (uint8_t)value;
+        if (v > NET_MODE_LINKLOCAL) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
+        s->use_dhcp = (uint8_t)v;
         break;
-
     case MB_HR_TRIG_SAVE:
-        if (value == MODBUS_TRIG_SAVE) { s_pending_save = 1u; }
-        else if (value != 0u) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
+        if (v == MODBUS_TRIG_SAVE) { s_pending_save = 1u; }
+        else if (v != 0u) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
         break;
-
     case MB_HR_TRIG_REBOOT:
-        if (value == MODBUS_TRIG_REBOOT) { s_pending_reboot = 1u; }
-        else if (value == MODBUS_TRIG_BOOTLOADER) { s_pending_bootloader = 1u; }
-        else if (value == MODBUS_TRIG_SWITCH_RESET) { s_pending_switch_reset = 1u; }
-        else if (value == MODBUS_TRIG_ANALOG_CYCLE) { aoc_module_request_power_cycle(); }
-        else if (value != 0u) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
+        if (v == MODBUS_TRIG_REBOOT) { s_pending_reboot = 1u; }
+        else if (v == MODBUS_TRIG_BOOTLOADER) { s_pending_bootloader = 1u; }
+        else if (v == MODBUS_TRIG_SWITCH_RESET) { s_pending_switch_reset = 1u; }
+        else if (v != 0u) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
         break;
-
     case MB_HR_TRIG_FACTORY_RESET:
-        if (value == MODBUS_TRIG_FACTORY_RESET) { s_pending_factory_reset = 1u; }
-        else if (value != 0u) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
+        if (v == MODBUS_TRIG_FACTORY_RESET) { s_pending_factory_reset = 1u; }
+        else if (v != 0u) { return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE; }
         break;
-
-    case MB_HR_CAL_COMMIT: {
-        if ((value & ~MB_CAL_COMMIT_SLOT_MASK) != MB_CAL_COMMIT_BASE) {
-            return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE;
-        }
-        const uint8_t cch = (uint8_t)(value & MB_CAL_COMMIT_SLOT_MASK);   /* = channel */
-        if (cch >= MB_AO_CHANNELS) {
-            return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE;
-        }
-        /* One-shot: fails if already locked or on Flash error. */
-        if (!calstore_commit(cch, 0u)) {
-            return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE;
-        }
-        break;
-    }
-
-    case MB_HR_CAL_ERASE_ARM:
-        if (value == MODBUS_TRIG_CAL_ERASE_ARM) {
-            s_cal_erase_arm_tick = HAL_GetTick();
-            s_cal_erase_armed    = 1u;
-        } else if (value == 0u) {
-            s_cal_erase_armed    = 0u;   /* explicit disarm */
-        } else {
-            return NMBS_EXCEPTION_ILLEGAL_DATA_VALUE;
-        }
-        break;
-
     default:
-        return NMBS_EXCEPTION_ILLEGAL_DATA_ADDRESS;
+        return NMBS_EXCEPTION_ILLEGAL_DATA_ADDRESS;   /* temperature is read-only */
     }
-
     return NMBS_ERROR_NONE;
-}
-
-static bool holding_address_valid(uint16_t address)
-{
-    uint8_t a, b, d;
-    bool c;
-    if (in_ch_block(address, &a, &b))       { return true; }
-    if (in_ao_cal(address, &a, &c, &d))     { return true; }
-    if (in_nominal(address, &a, &d))        { return true; }
-
-    if (address >= MB_HR_LOSS_TIMEOUT && address <= MB_HR_USE_DHCP) { return true; }
-    if (address == MB_HR_TRIG_SAVE || address == MB_HR_TRIG_REBOOT ||
-        address == MB_HR_TRIG_FACTORY_RESET) { return true; }
-    if (address == MB_HR_CAL_COMMIT || address == MB_HR_CAL_ERASE_ARM ||
-        address == MB_HR_POLL_MS) { return true; }
-    if (address == MB_HR_TEMPERATURE) { return true; }
-    return false;
 }
 
 /* ---------------------------------------------------------------------------
  * nanoMODBUS callbacks
  * ------------------------------------------------------------------------- */
-static nmbs_error cb_read_input_registers(uint16_t address, uint16_t quantity,
-                                          uint16_t* registers_out)
+static nmbs_error cb_read_input_registers(uint16_t address, uint16_t quantity, uint16_t* out)
 {
     for (uint16_t i = 0; i < quantity; i++) {
         const uint16_t a = (uint16_t)(address + i);
-        if (!input_address_valid(a)) {
-            return NMBS_EXCEPTION_ILLEGAL_DATA_ADDRESS;
-        }
-        registers_out[i] = read_input(a);
+        if (!input_address_valid(a)) { return NMBS_EXCEPTION_ILLEGAL_DATA_ADDRESS; }
+        out[i] = read_input(a);
     }
     return NMBS_ERROR_NONE;
 }
 
-static nmbs_error cb_read_holding_registers(uint16_t address, uint16_t quantity,
-                                            uint16_t* registers_out)
+static nmbs_error cb_read_holding_registers(uint16_t address, uint16_t quantity, uint16_t* out)
 {
     for (uint16_t i = 0; i < quantity; i++) {
         const uint16_t a = (uint16_t)(address + i);
-        if (!holding_address_valid(a)) {
-            return NMBS_EXCEPTION_ILLEGAL_DATA_ADDRESS;
-        }
-        registers_out[i] = read_holding(a);
+        if (!holding_address_valid(a)) { return NMBS_EXCEPTION_ILLEGAL_DATA_ADDRESS; }
+        out[i] = read_holding(a);
     }
     return NMBS_ERROR_NONE;
 }
 
 static nmbs_error cb_write_single_register(uint16_t address, uint16_t value)
 {
-    if (!holding_address_valid(address)) {
-        return NMBS_EXCEPTION_ILLEGAL_DATA_ADDRESS;
-    }
+    if (!holding_address_valid(address)) { return NMBS_EXCEPTION_ILLEGAL_DATA_ADDRESS; }
     return apply_holding_write(address, value);
 }
 
-static nmbs_error cb_write_multiple_registers(uint16_t address, uint16_t quantity,
-                                              const uint16_t* registers)
+static nmbs_error cb_write_multiple_registers(uint16_t address, uint16_t quantity, const uint16_t* regs)
 {
     for (uint16_t i = 0; i < quantity; i++) {
-        if (!holding_address_valid((uint16_t)(address + i))) {
-            return NMBS_EXCEPTION_ILLEGAL_DATA_ADDRESS;
-        }
+        if (!holding_address_valid((uint16_t)(address + i))) { return NMBS_EXCEPTION_ILLEGAL_DATA_ADDRESS; }
     }
     for (uint16_t i = 0; i < quantity; i++) {
-        const nmbs_error e = apply_holding_write((uint16_t)(address + i), registers[i]);
-        if (e != NMBS_ERROR_NONE) {
-            return e;
-        }
+        const nmbs_error e = apply_holding_write((uint16_t)(address + i), regs[i]);
+        if (e != NMBS_ERROR_NONE) { return e; }
     }
     return NMBS_ERROR_NONE;
 }
@@ -550,7 +246,4 @@ static const nmbs_callbacks s_callbacks = {
     .write_multiple_registers  = cb_write_multiple_registers,
 };
 
-const nmbs_callbacks* modbus_app_get_callbacks(void)
-{
-    return &s_callbacks;
-}
+const nmbs_callbacks* modbus_app_get_callbacks(void) { return &s_callbacks; }

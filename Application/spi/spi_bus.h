@@ -2,13 +2,14 @@
   ******************************************************************************
   * @file    spi_bus.h
   * @brief   Minimal bare-register SPI1 master driver shared by the DAC80508
-  *          and the MCP23S17 (chip-selects are driven by their drivers).
+  *          and the MCP3008 readback ADC (chip-selects driven by their drivers).
   *
   *  The two slaves need different clock phases — DAC80508 latches SDIN on the
-  *  falling SCLK edge (mode 1), MCP23S17 only supports modes 0 and 3 — so the
+  *  falling SCLK edge (mode 1), MCP3008 uses modes 0 or 3 — so the
   *  mode is selected per transaction with spi_bus_set_mode(). Otherwise:
   *    - Master, 8-bit, MSB first
-  *    - ~2.6 MHz (PCLK2 / 32) — conservative, tolerant of the digital isolators
+  *    - ~2.6 MHz (PCLK2 / 32): below the MCP3008 3.6 MHz limit at 5 V, far
+ *      above its ~10 kHz minimum, tolerant of the digital isolators
   *
   *  Pins (AF5):
   *    - PA5  SPI1_SCK
@@ -29,7 +30,7 @@ extern "C" {
 #endif
 
 typedef enum {
-    SPI_BUS_MODE0 = 0,   /* CPOL 0, CPHA 0 — MCP23S17          */
+    SPI_BUS_MODE0 = 0,   /* CPOL 0, CPHA 0 — MCP3008           */
     SPI_BUS_MODE1 = 1,   /* CPOL 0, CPHA 1 — DAC80508          */
     SPI_BUS_MODE2 = 2,
     SPI_BUS_MODE3 = 3,
