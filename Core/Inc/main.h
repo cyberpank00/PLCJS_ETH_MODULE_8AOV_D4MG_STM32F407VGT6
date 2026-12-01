@@ -78,15 +78,20 @@ void Error_Handler(void);
 #define MCP_CS_Pin          GPIO_PIN_8
 #define MCP_CS_GPIO_Port    GPIOD
 
-/* Isolated 24 V loop supply (URB2424S-6WR3) enable, via a PNP inverter to the
- * converter's CTRL pin. The DAC and the GPIO expander are powered from this
- * rail too, so it must be on before they are configured. */
+/* Isolated ±15 V supply (Mean Well DPBW06F-15) remote ON/OFF. The DAC, the
+ * MCP3008 and 5V_ISO are powered from it.
+ * Datasheet: ON/OFF is active-high and current driven — pin open = ON,
+ * 2..4 mA sourced INTO the pin (referenced to -Vin = GND) = OFF.
+ * Logic used here: PVD_CTRL = 1 -> current into CTRL -> OFF; 0 / MCU in reset
+ * -> pin open -> ON.
+ * Board of 13.11.2026: PB7 -> 2k2 -> AO3400A (gate 10k to GND) whose drain
+ * only shorts CTRL to GND. That never sources current, so the converter stays
+ * ON for either level and the DC/DC restart has no effect on this revision.
+ * It needs a current source into CTRL (GPIO -> resistor, or a high-side
+ * switch). With a non-inverting fix these levels stay; with an inverting one
+ * flip these two lines only. */
 #define PVD_CTRL_Pin        GPIO_PIN_7
 #define PVD_CTRL_GPIO_Port  GPIOB
-/* MCU level that turns the loop supply ON. PB7 drives the base of a PNP
- * (BC858) through 2k2; the converter's CTRL pin is pulled to the "off" state
- * by 10k otherwise, so the PNP must conduct (base LOW) to enable. If the rail
- * turns out inverted on hardware, flip these two lines only. */
 #define PVD_CTRL_ON_LEVEL   GPIO_PIN_RESET
 #define PVD_CTRL_OFF_LEVEL  GPIO_PIN_SET
 

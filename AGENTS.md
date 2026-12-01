@@ -69,7 +69,16 @@ The TZ section 12 acceptance on a board is the real verification.
   holds a complete copy meanwhile. Changing `settings_t` or `calib_rec_t` needs a
   new record type version (`SETTINGS_NVS_TYPE` / `CALIB_NVS_TYPE`). Writes are
   done from housekeeping or `main()`, never from the tcpip / Modbus thread.
-- **Polarity flags** (unverified on hardware): `PVD_CTRL_ON_LEVEL` in `main.h`.
+- **PVD_CTRL / DC/DC remote ON/OFF.** DPBW06F datasheet: ON/OFF is
+  active-high and current driven — pin open = ON, 2..4 mA sourced into the pin
+  (vs −Vin = GND) = OFF. Firmware: `PVD_CTRL_ON_LEVEL = GPIO_PIN_RESET` (0 or
+  MCU reset = ON, 1 = OFF) in `main.h`, the only place to flip it.
+  **The 13.11.2026 board cannot switch the converter off:** AO3400A only
+  shorts CTRL to GND, so the rail is on at either level and `start_restart()`
+  / service command 6 are no-ops in hardware (IR347 still counts). Needs a
+  current source into CTRL (GPIO via resistor or a high-side switch); a
+  non-inverting fix needs no code change. TZ 7.4 assumes "CTRL to −Vin = OFF",
+  which contradicts the datasheet.
 - **Gain** ×4.74 is the nominal (`BOARD_OUT_GAIN`); the schematic of 13.11.2026
   draws R33/R34-type resistors swapped — the board must be built with 37k4 in
   the feedback.

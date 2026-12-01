@@ -61,4 +61,14 @@ ctest --test-dir build/host-tests --output-on-failure
 ## Status
 
 Builds and passes the host tests. Hardware acceptance (TZ section 12) has
-**not** been run; `PVD_CTRL` polarity and the DAC SDO tri-state are unverified.
+**not** been run; the DAC SDO tri-state is unverified.
+
+**DC/DC remote ON/OFF: schematic error on the 13.11.2026 revision.** The
+DPBW06F ON/OFF input is active-high and current driven: pin open = ON, 2..4 mA
+sourced into the pin (referenced to −Vin = GND) = OFF. The board only shorts
+CTRL to GND through an AO3400A, which never sources current. So the converter
+is ON at either `PVD_CTRL` level, and the DC/DC restart (TZ 7.3, service
+command 6 in HR207) has no effect: IR347 counts, the rail stays up. Fix: drive
+current into CTRL (GPIO through ~470–680 Ω, or a high-side switch). The
+firmware already uses `PVD_CTRL_ON_LEVEL = GPIO_PIN_RESET` (0 / reset = ON,
+1 = OFF); for an inverting fix flip the two lines in `Core/Inc/main.h`.
