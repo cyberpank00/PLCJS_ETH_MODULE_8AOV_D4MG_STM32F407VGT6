@@ -84,12 +84,8 @@ void Error_Handler(void);
  * 2..4 mA sourced INTO the pin (referenced to -Vin = GND) = OFF.
  * Logic used here: PVD_CTRL = 1 -> current into CTRL -> OFF; 0 / MCU in reset
  * -> pin open -> ON.
- * Board of 13.11.2026: PB7 -> 2k2 -> AO3400A (gate 10k to GND) whose drain
- * only shorts CTRL to GND. That never sources current, so the converter stays
- * ON for either level and the DC/DC restart has no effect on this revision.
- * It needs a current source into CTRL (GPIO -> resistor, or a high-side
- * switch). With a non-inverting fix these levels stay; with an inverting one
- * flip these two lines only. */
+ * HW 1.1: PB7 -> 1 kOhm -> CTRL, 10 kOhm pull-down at PB7. Check actual
+ * CTRL current and rail shutdown on the bench. The AO3400A batch is retired. */
 #define PVD_CTRL_Pin        GPIO_PIN_7
 #define PVD_CTRL_GPIO_Port  GPIOB
 #define PVD_CTRL_ON_LEVEL   GPIO_PIN_RESET

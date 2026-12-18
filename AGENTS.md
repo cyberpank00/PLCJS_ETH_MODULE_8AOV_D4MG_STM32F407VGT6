@@ -32,6 +32,10 @@ ctest --test-dir build/host-tests --output-on-failure
 "Verified" without hardware = both presets warning-free + host tests green.
 The TZ section 12 acceptance on a board is the real verification.
 
+The `.ioc` mirrors the board GPIO, idle levels and SPI1 pins. SPI1 is owned by
+the register-level driver: do not add a generated `MX_SPI1_Init()` call.
+Target HW 1.1 only. The faulty DC/DC pilot batch is retired.
+
 ## Module map (`Application/`)
 
 | Module | Responsibility |
@@ -73,15 +77,9 @@ The TZ section 12 acceptance on a board is the real verification.
   active-high and current driven — pin open = ON, 2..4 mA sourced into the pin
   (vs −Vin = GND) = OFF. Firmware: `PVD_CTRL_ON_LEVEL = GPIO_PIN_RESET` (0 or
   MCU reset = ON, 1 = OFF) in `main.h`, the only place to flip it.
-  **The 13.11.2026 board cannot switch the converter off:** AO3400A only
-  shorts CTRL to GND, so the rail is on at either level and `start_restart()`
-  / service command 6 are no-ops in hardware (IR347 still counts). Needs a
-  current source into CTRL (GPIO via resistor or a high-side switch); a
-  non-inverting fix needs no code change. TZ 7.4 assumes "CTRL to −Vin = OFF",
-  which contradicts the datasheet.
-- **Gain** ×4.74 is the nominal (`BOARD_OUT_GAIN`); the schematic of 13.11.2026
-  draws R33/R34-type resistors swapped — the board must be built with 37k4 in
-  the feedback.
+  HW 1.1: PB7 through 1 kOhm to CTRL, 10 kOhm pull-down on PB7.
+  Verify CTRL current and actual rail shutdown; IR347 counts attempts only.
+- **Gain** x4.74: 37k4 feedback and 10k to ground on HW 1.1.
 
 ### Single sources of truth
 - Identity — `fw_header.h`: `FW_PRODUCT_ID = 0x504C0808`, `FW_HW_REVISION =

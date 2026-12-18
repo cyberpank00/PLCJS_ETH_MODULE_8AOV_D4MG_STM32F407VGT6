@@ -14,7 +14,7 @@ booster (~15 mA limit) → terminal; MCP3008 readback (10 bit, VREF 5V_ISO)
 through 100k/33k. Isolated ±15 V from a DPBW06F-15, enabled by `PVD_CTRL`
 (PB7). SPI1 at ≈2.6 MHz, DAC mode 1, ADC mode 0. Channel AVk+ is driven by DAC
 OUT `{6,5,4,7,3,2,1,0}`, readback is straight (`Application/board/board_pins.h`).
-The gain resistors are drawn swapped on the 13.11.2026 schematic: the gain
+HW 1.1: the gain
 ×4.74 needs 10k to ground and 37k4 in the feedback path.
 
 ## Behaviour
@@ -63,12 +63,7 @@ ctest --test-dir build/host-tests --output-on-failure
 Builds and passes the host tests. Hardware acceptance (TZ section 12) has
 **not** been run; the DAC SDO tri-state is unverified.
 
-**DC/DC remote ON/OFF: schematic error on the 13.11.2026 revision.** The
-DPBW06F ON/OFF input is active-high and current driven: pin open = ON, 2..4 mA
-sourced into the pin (referenced to −Vin = GND) = OFF. The board only shorts
-CTRL to GND through an AO3400A, which never sources current. So the converter
-is ON at either `PVD_CTRL` level, and the DC/DC restart (TZ 7.3, service
-command 6 in HR207) has no effect: IR347 counts, the rail stays up. Fix: drive
-current into CTRL (GPIO through ~470–680 Ω, or a high-side switch). The
-firmware already uses `PVD_CTRL_ON_LEVEL = GPIO_PIN_RESET` (0 / reset = ON,
-1 = OFF); for an inverting fix flip the two lines in `Core/Inc/main.h`.
+**DC/DC remote ON/OFF (HW 1.1).** The faulty pilot batch is retired.
+PB7 drives CTRL through 1 kOhm with a 10 kOhm pull-down at PB7. Low = ON.
+Verify that high sources 2..4 mA into DPBW06F-15 CTRL and both rails turn
+off. IR347 counts restart attempts, not confirmed power cycles.
